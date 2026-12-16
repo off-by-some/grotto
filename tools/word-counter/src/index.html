@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#111827" />
+    <title><!-- title --></title>
+    <!-- styles -->
+  </head>
+  <body>
+    <main class="card">
+      <a class="back" href="../">← All tools</a>
+      <p class="eyebrow">A tiny tool</p>
+      <h1>Word Counter</h1>
+      <p class="description">A quick count for whatever you’re writing.</p>
+      <label class="sr-only" for="text">Text to count</label>
+      <textarea id="text" placeholder="Start typing or paste your text…" spellcheck="true"></textarea>
+      <div class="stats" aria-live="polite">
+        <div><output id="words">0</output><span>words</span></div>
+        <div><output id="characters">0</output><span>characters</span></div>
+        <div><output id="sentences">0</output><span>sentences</span></div>
+      </div>
+    </main>
+    <!-- script -->
+  </body>
+</html>

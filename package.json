@@ -1,0 +1,10 @@
+{
+  "name": "grotto",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "npm run build && node scripts/serve.mjs",
+    "test": "npm run build && node --test"
+  }
+}
