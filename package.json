@@ -4,7 +4,6 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "dev": "npm run build && node scripts/serve.mjs",
-    "test": "npm run build && node --test"
+    "dev": "npm run build && node scripts/serve.mjs"
   }
 }

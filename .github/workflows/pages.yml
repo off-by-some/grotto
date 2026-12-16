@@ -23,7 +23,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm test
+      - name: Install and test tool packages
+        run: |
+          for tool in tools/*/; do
+            npm ci --prefix "$tool"
+            npm test --prefix "$tool"
+          done
+      - run: npm run build
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

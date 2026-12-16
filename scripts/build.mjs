@@ -1,6 +1,7 @@
-import { readdir, readFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { access, readdir, readFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 const rootDirectory = fileURLToPath(new URL('../', import.meta.url));
 const toolsDirectory = join(rootDirectory, 'tools');
@@ -16,14 +17,19 @@ if (toolDirectories.length === 0) {
 }
 
 for (const toolDirectory of toolDirectories) {
-  const buildPath = join(toolsDirectory, toolDirectory.name, 'build.mjs');
-  const toolBuild = await import(pathToFileURL(buildPath));
+  const toolPath = join(toolsDirectory, toolDirectory.name);
+  const packagePath = join(toolPath, 'package.json');
+  const packageJson = JSON.parse(await readFile(packagePath, 'utf8'));
 
-  if (typeof toolBuild.build !== 'function') {
-    throw new Error(`${buildPath} must export a build() function`);
+  if (packageJson.name !== toolDirectory.name || typeof packageJson.scripts?.build !== 'string') {
+    throw new Error(`${packagePath} must define this tool's name and a build script`);
   }
 
-  await toolBuild.build();
+  execFileSync('npm', ['run', 'build', '--prefix', toolPath], {
+    cwd: rootDirectory,
+    stdio: 'inherit',
+  });
+  await access(join(outputDirectory, toolDirectory.name, 'index.html'));
   console.log(`Built ${toolDirectory.name}`);
 }
 
