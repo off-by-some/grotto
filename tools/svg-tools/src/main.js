@@ -1,0 +1,462 @@
+import ENGINE_WASM from './engine.cpp'; // compiled to WebAssembly by build.mjs
+
+/* ================================================================ helpers */
+const $ = id => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const makeCanvas = (w, h) => Object.assign(document.createElement('canvas'), {width: w, height: h});
+const bytesText = n => n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : `${(n / 1e6).toFixed(1)} MB`;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const touchDevice = matchMedia('(pointer: coarse)').matches;
+
+/* =============================================================== settings */
+const QUALITY = {
+  quick: {label: 'Quick', pixels: 1e6, note: 'A fast look, with the least memory.'},
+  balanced: {label: 'Balanced', pixels: 4e6, note: 'Right for most pictures.'},
+  best: {label: 'Best', pixels: 8e6, note: 'Finest edges. Slow, and best on a computer.'},
+};
+const FORMAT = {
+  svg: {label: 'SVG', mime: 'image/svg+xml', note: 'Sharp at any size, and editable.'},
+  png: {label: 'PNG', mime: 'image/png', note: 'Exact pixels. Keeps transparency.'},
+  jpg: {label: 'JPG', mime: 'image/jpeg', note: 'Small and opens anywhere. White background.'},
+  webp: {label: 'WebP', mime: 'image/webp', note: 'Smaller than PNG. Keeps transparency.'},
+};
+const PRESET = {1: {label: 'Original'}, 2: {label: '2×'}, '4k': {label: '4K'}, own: {label: 'Custom'}};
+const STORE = 'p2v';
+const settings = {detail: 0, qual: 'balanced', fmt: 'svg', preset: '1'};
+try {
+  const saved = JSON.parse(localStorage.getItem(STORE)) || {};
+  if (Number.isFinite(saved.detail)) settings.detail = clamp(Math.round(saved.detail), -10, 10);
+  if (saved.qual in QUALITY) settings.qual = saved.qual;
+  if (saved.fmt in FORMAT) settings.fmt = saved.fmt;
+  if (saved.preset in PRESET && saved.preset !== 'own') settings.preset = saved.preset;
+} catch { /* private mode: defaults are fine */ }
+function remember() { try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch { /* same */ } }
+
+function segmented(id, options, onChange) {
+  $(id).innerHTML = Object.entries(options).map(([value, o]) =>
+    `<label><input type="radio" name="${id}" id="${id}-${value}" value="${value}"${settings[id] === value ? ' checked' : ''}>${o.label}</label>`).join('');
+  $(id).addEventListener('change', e => { settings[id] = e.target.value; remember(); onChange(); });
+}
+
+/* ================================================================== state */
+let picture = null;   // {canvas, w, h, name, opaque, sample}; w and h are the true size
+let vector = null;    // {svg, vw, vh, line, items, bitmap}
+let worker = null, core = null;
+
+function say(text = '', bad = true) {
+  $('msg').hidden = !text; $('msg').textContent = text; $('msg').classList.toggle('bad', bad);
+}
+
+/* ============================================================= conversion */
+// Runs inside a worker, so the page stays responsive while it computes.
+async function work({data: {module, pixels, w, h, detail, max}}) {
+  try {
+    const imports = {};
+    for (const i of WebAssembly.Module.imports(module)) (imports[i.module] ??= {})[i.name] = () => 0;
+    imports.env.progress = (stage, part) => postMessage({stage, part});
+    const x = (await WebAssembly.instantiate(module, imports)).exports;
+    x._initialize?.();
+    const at = x.input_ptr(pixels.length) >>> 0;
+    new Uint8Array(x.memory.buffer).set(pixels, at);
+    const shapes = x.run(w, h, detail, max);
+    const svg = new Uint8Array(x.memory.buffer, x.svg_ptr() >>> 0, x.svg_len()).slice();
+    postMessage({shapes, svg}, [svg.buffer]);
+  } catch (error) { postMessage({error: String(error?.message || error)}); }
+}
+const workerUrl = URL.createObjectURL(new Blob([`onmessage = ${work}`], {type: 'text/javascript'}));
+const STAGES = [['Preparing', 0, .02], ['Finding shapes', .02, .52], ['Fitting outlines', .52, .92], ['Drawing curves', .92, 1]];
+
+function progress(text, part) {
+  if ($('step').textContent !== text) $('step').textContent = text;
+  $('fill').style.transform = `scaleX(${part})`;
+  $('track').setAttribute('aria-valuenow', Math.round(part * 100));
+}
+function endWork() {
+  worker?.terminate(); worker = null;
+  $('busy').hidden = true; $('stage').classList.remove('busy');
+}
+function pauseWork(text) {                 // cancelled or failed: offer another go
+  endWork();
+  $('busy').hidden = false; $('busy').classList.add('stopped'); $('step').textContent = text; $('cancel').textContent = 'Convert';
+  refreshActions();
+}
+async function convert() {
+  if (!picture) return;
+  endWork(); say();
+  const job = picture, started = performance.now();
+  $('busy').hidden = false; $('busy').classList.remove('stopped'); $('stage').classList.add('busy'); $('cancel').textContent = 'Cancel';
+  progress('Preparing', 0);
+  try { core ??= await WebAssembly.compile(ENGINE_WASM); }
+  catch { pauseWork('Not converted'); say('This browser cannot run the converter. Try a current Chrome, Edge, Firefox or Safari.'); return; }
+  if (job !== picture) return;
+  endWork(); $('busy').hidden = false; $('stage').classList.add('busy');
+
+  const {width, height} = job.canvas, pixels = job.canvas.getContext('2d').getImageData(0, 0, width, height).data;
+  const me = worker = new Worker(workerUrl);
+  refreshActions();
+  const fail = () => {
+    if (worker !== me) return;
+    pauseWork('Not converted');
+    say(settings.qual === 'quick' ? 'This device ran out of memory. Try a smaller picture.' : 'This device ran out of memory. Choose Quick and try again.');
+  };
+  me.onerror = fail;
+  me.onmessage = ({data}) => {
+    if (worker !== me) return;
+    if (data.error) { console.error(data.error); fail(); return; }
+    if (!data.svg) { const [text, a, b] = STAGES[data.stage]; progress(text, a + (b - a) * data.part); return; }
+    endWork();
+    vector = readSvg(new TextDecoder().decode(data.svg));
+    const k = Math.min(2, (touchDevice ? 2048 : 3000) / Math.max(job.w, job.h));
+    vector.bitmap = render(Math.max(1, Math.round(job.w * k)), Math.max(1, Math.round(job.h * k)));
+    $('fShapes').textContent = data.shapes.toLocaleString();
+    $('fBytes').textContent = bytesText(data.svg.length);
+    $('fSecs').textContent = `${((performance.now() - started) / 1e3).toFixed(1)} s`;
+    refreshActions(); viewChanged();
+  };
+  me.postMessage({module: core, pixels, w: width, h: height, detail: 2 ** (settings.detail / 10), max: QUALITY[settings.qual].pixels}, [pixels.buffer]);
+}
+
+/* ================================================================ drawing */
+// The SVG text is the single source of truth: every canvas is drawn from it.
+function readSvg(svg) {
+  const [, vw, vh] = svg.match(/viewBox="0 0 (\d+) (\d+)"/), line = +svg.match(/stroke-width="([\d.]+)"/)[1];
+  const items = [], gradients = {};
+  for (const row of svg.split('\n')) {
+    const p = row.match(/^<path (fill|stroke)="([^"]+)" d="([^"]*)"/);
+    if (p) { items.push({fill: p[1] === 'fill', paint: p[2].startsWith('url') ? gradients[p[2].slice(5, -1)] : p[2], path: new Path2D(p[3])}); continue; }
+    const g = row.match(/id="(g\d+)" x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)".*?stop-color="([^"]+)".*?stop-color="([^"]+)"/);
+    if (g) { const q = view.createLinearGradient(+g[2], +g[3], +g[4], +g[5]); q.addColorStop(0, g[6]); q.addColorStop(1, g[7]); gradients[g[1]] = q; }
+  }
+  return {svg, vw: +vw, vh: +vh, line, items, bitmap: null};
+}
+function paintVector(ctx, w, h, x = 0, y = 0) {
+  ctx.setTransform(w / vector.vw, 0, 0, h / vector.vh, x, y);
+  ctx.lineWidth = vector.line;
+  for (const {fill, paint, path} of vector.items) {
+    if (fill) { ctx.fillStyle = paint; ctx.fill(path); } else { ctx.strokeStyle = paint; ctx.stroke(path); }
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (!picture.opaque) return;             // close the faint see-through seams between shapes
+  ctx.globalCompositeOperation = 'destination-over';
+  for (let i = 0; i < 3; i++) ctx.drawImage(ctx.canvas, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+}
+function render(w, h, background) {
+  const canvas = makeCanvas(w, h), ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  paintVector(ctx, w, h);
+  if (background) { ctx.globalCompositeOperation = 'destination-over'; ctx.fillStyle = background; ctx.fillRect(0, 0, w, h); }
+  return canvas;
+}
+
+/* ================================================================= viewer */
+const stage = $('stage'), bar = $('bar'), view = $('view').getContext('2d');
+const PAD = 24, MAX_ZOOM = 32;
+const cam = {s: 1, x: 0, y: 0};            // CSS pixels per picture pixel, and the picture's top left
+let stageW = 0, stageH = 0, dpr = 1, fitScale = 1, split = .5, barAt = 0;
+let sharp = null, sharpTimer = 0, frame = 0, glide = 0, checker = null;
+
+const isFit = () => cam.s <= fitScale * 1.001;
+function settleCam() {                     // small pictures stay centred; large ones keep their edges in reach
+  for (const [axis, room, size] of [['x', stageW, picture.w * cam.s], ['y', stageH, picture.h * cam.s]])
+    cam[axis] = size <= room ? (room - size) / 2 : clamp(cam[axis], room - size - PAD, PAD);
+}
+function zoomAt(scale, cx = stageW / 2, cy = stageH / 2) {
+  const s = clamp(scale, fitScale, Math.max(MAX_ZOOM, fitScale * 4)), k = s / cam.s;
+  cam.x = cx - (cx - cam.x) * k; cam.y = cy - (cy - cam.y) * k; cam.s = s;
+  viewChanged();
+}
+function glideTo(scale, cx, cy) {          // buttons, keys and double taps ease; gestures track the hand
+  cancelAnimationFrame(glide);
+  const from = cam.s, to = clamp(scale, fitScale, Math.max(MAX_ZOOM, fitScale * 4)), t0 = performance.now();
+  if (calm.matches) { zoomAt(to, cx, cy); return; }
+  const tick = now => {
+    const t = clamp((now - t0) / 220, 0, 1), e = 1 - (1 - t) ** 3;
+    zoomAt(from * (to / from) ** e, cx, cy);
+    if (t < 1) glide = requestAnimationFrame(tick);
+  };
+  glide = requestAnimationFrame(tick);
+}
+function viewChanged() {
+  if (!picture) return;
+  settleCam(); sharp = null; redraw(); clearTimeout(sharpTimer);
+  stage.classList.toggle('zoomed', !isFit());
+  $('pct').textContent = `${Math.round(cam.s * 100)}%`;
+  $('zoomOut').disabled = $('zoomFit').disabled = isFit();
+  if (vector?.bitmap && picture.w * cam.s * dpr > vector.bitmap.width * 1.02) sharpTimer = setTimeout(sharpen, 200);
+}
+function sharpen() {                       // at rest, redraw the real curves for exactly this view
+  if (!vector?.bitmap || pointers.size) return;
+  const canvas = makeCanvas($('view').width, $('view').height), ctx = canvas.getContext('2d'), box = pictureBox();
+  ctx.beginPath(); ctx.rect(...box); ctx.clip();
+  paintVector(ctx, box[2], box[3], box[0], box[1]);
+  sharp = canvas; redraw();
+}
+const pictureBox = () => [cam.x * dpr, cam.y * dpr, picture.w * cam.s * dpr, picture.h * cam.s * dpr];
+function redraw() { frame ||= requestAnimationFrame(() => { frame = 0; draw(); }); }
+function draw() {
+  const {width, height} = $('view');
+  view.setTransform(1, 0, 0, 1, 0, 0); view.clearRect(0, 0, width, height);
+  if (!picture) return;
+  const box = pictureBox(), ready = !!vector?.bitmap;
+  const left = Math.max(0, cam.x), right = Math.min(stageW, cam.x + picture.w * cam.s);
+  const top = Math.max(0, cam.y), bottom = Math.min(stageH, cam.y + picture.h * cam.s);
+  barAt = ready ? clamp(split * stageW, left, right) : right;
+  const side = (a, b, paint) => {
+    if (b <= a) return;
+    view.save(); view.beginPath(); view.rect(a * dpr, 0, (b - a) * dpr, height); view.clip();
+    if (!picture.opaque) { view.fillStyle = checker ??= makeChecker(); view.fillRect(...box); }
+    paint(); view.restore();
+  };
+  side(left, barAt, () => { view.imageSmoothingEnabled = cam.s * dpr < 4; view.imageSmoothingQuality = 'high'; view.drawImage(picture.canvas, ...box); });
+  if (ready) side(barAt, right, () => { view.imageSmoothingQuality = 'high'; sharp ? view.drawImage(sharp, 0, 0) : view.drawImage(vector.bitmap, ...box); });
+
+  bar.hidden = $('tagA').hidden = $('tagB').hidden = !ready;
+  if (!ready) return;
+  bar.style.cssText = `transform:translateX(${barAt}px);top:${top}px;height:${bottom - top}px`;
+  const part = Math.round((barAt - left) / Math.max(1, right - left) * 100);
+  bar.setAttribute('aria-valuenow', part); bar.setAttribute('aria-valuetext', `${part}% original`);
+  $('tagA').style.transform = `translate(${left + 12}px,${top + 12}px)`; $('tagA').classList.toggle('off', barAt - left < 112);
+  $('tagB').style.transform = `translate(${right - 12}px,${top + 12}px) translateX(-100%)`; $('tagB').classList.toggle('off', right - barAt < 112);
+}
+function makeChecker() {
+  const tile = makeCanvas(16, 16), t = tile.getContext('2d');
+  t.fillStyle = '#fff'; t.fillRect(0, 0, 16, 16); t.fillStyle = '#dddbd6'; t.fillRect(0, 0, 8, 8); t.fillRect(8, 8, 8, 8);
+  return view.createPattern(tile, 'repeat');
+}
+function measure() {
+  const wasFit = !stageW || isFit(), midX = (stageW / 2 - cam.x) / cam.s, midY = (stageH / 2 - cam.y) / cam.s;
+  stageW = stage.clientWidth; stageH = stage.clientHeight; dpr = Math.min(devicePixelRatio || 1, 3);
+  const w = Math.round(stageW * dpr), h = Math.round(stageH * dpr);
+  if ($('view').width !== w || $('view').height !== h) { $('view').width = w; $('view').height = h; }
+  if (!picture || !stageW) return;
+  const pad = Math.min(PAD, stageW * .04);
+  fitScale = Math.min((stageW - pad * 2) / picture.w, (stageH - pad * 2) / picture.h);
+  if (wasFit) cam.s = fitScale; else { cam.s = Math.max(cam.s, fitScale); cam.x = stageW / 2 - midX * cam.s; cam.y = stageH / 2 - midY * cam.s; }
+  if (frame) { cancelAnimationFrame(frame); frame = 0; }
+  viewChanged(); draw();                   // same frame, so resizing never flashes
+}
+new ResizeObserver(measure).observe(stage);
+
+/* --------------------------------------------------------------- pointers */
+const pointers = new Map();                // id -> {x, y}
+let mode = '', grab = 0, travelled = 0, lastTap = {t: 0, x: 0, y: 0};
+const place = e => { const r = stage.getBoundingClientRect(); return {x: e.clientX - r.left, y: e.clientY - r.top}; };
+
+stage.addEventListener('pointerdown', e => {
+  if (!picture || e.button || e.target.closest('button, #busy')) return;
+  const p = place(e), onBar = !!e.target.closest('#bar');
+  if (e.pointerType === 'mouse' || onBar) e.preventDefault();      // no text or picture selection
+  cancelAnimationFrame(glide); getSelection()?.removeAllRanges();
+  pointers.set(e.pointerId, p); stage.setPointerCapture(e.pointerId);
+  if (pointers.size > 1) { mode = 'pinch'; travelled = 99; document.body.classList.remove('sliding'); return; }
+  travelled = 0; mode = onBar ? 'slide' : 'pan';
+  if (onBar) { grab = p.x - barAt; document.body.classList.add('sliding'); bar.focus({preventScroll: true, focusVisible: false}); }
+  else { stage.focus({preventScroll: true, focusVisible: false}); if (!isFit()) stage.classList.add('moving'); }
+});
+stage.addEventListener('pointermove', e => {
+  const was = pointers.get(e.pointerId); if (!was) return;
+  const p = place(e); pointers.set(e.pointerId, p); travelled += Math.hypot(p.x - was.x, p.y - was.y);
+  if (mode === 'slide') { split = clamp((p.x - grab) / stageW, 0, 1); redraw(); }
+  else if (mode === 'pinch' && pointers.size === 2) {
+    const other = [...pointers].find(([id]) => id !== e.pointerId)[1], gap = q => Math.hypot(q.x - other.x, q.y - other.y) || 1;
+    cam.x += (p.x - was.x) / 2; cam.y += (p.y - was.y) / 2;
+    zoomAt(cam.s * gap(p) / gap(was), (p.x + other.x) / 2, (p.y + other.y) / 2);
+  } else if (mode === 'pan' && !isFit()) { cam.x += p.x - was.x; cam.y += p.y - was.y; viewChanged(); }
+});
+function release(e) {
+  if (!pointers.delete(e.pointerId)) return;
+  if (pointers.size) { mode = 'pan'; return; }
+  document.body.classList.remove('sliding'); stage.classList.remove('moving');
+  if (e.type === 'pointerup' && mode === 'pan' && travelled < 8) {
+    const p = place(e), again = e.timeStamp - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 28;
+    lastTap = again ? {t: 0, x: 0, y: 0} : {t: e.timeStamp, ...p};
+    if (again) glideTo(isFit() ? Math.max(1, fitScale * 3) : fitScale, p.x, p.y);
+  }
+  if (mode !== 'slide' || !sharp) viewChanged();
+  mode = '';
+}
+stage.addEventListener('pointerup', release);
+stage.addEventListener('pointercancel', release);
+for (const type of ['dragstart', 'selectstart']) stage.addEventListener(type, e => e.preventDefault());
+stage.addEventListener('contextmenu', e => { if (touchDevice) e.preventDefault(); });
+
+/* ---------------------------------------------- wheel, trackpad and pinch */
+// Trackpad: two fingers move, pinch zooms.  Mouse: the wheel zooms.
+// A gesture keeps the kind it started with, so momentum never flips mid-way.
+let wheelEnd = 0, wheelIsMouse = false;
+stage.addEventListener('wheel', e => {
+  if (!picture) return;
+  e.preventDefault(); cancelAnimationFrame(glide);
+  if (e.timeStamp - wheelEnd > 180) wheelIsMouse = e.deltaMode !== 0 || (!e.deltaX && Math.abs(e.deltaY) >= 50 && Math.abs(e.wheelDeltaY || 0) % 120 === 0);
+  wheelEnd = e.timeStamp;
+  const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? stageH : 1, dx = e.deltaX * unit, dy = e.deltaY * unit, p = place(e);
+  if (e.ctrlKey || e.metaKey) zoomAt(cam.s * Math.exp(-clamp(dy, -60, 60) * (wheelIsMouse ? .004 : .01)), p.x, p.y);
+  else if (wheelIsMouse && !e.shiftKey) zoomAt(cam.s * Math.exp(-clamp(dy, -120, 120) * .0025), p.x, p.y);
+  else if (!isFit()) { cam.x -= e.shiftKey && !dx ? dy : dx; cam.y -= e.shiftKey && !dx ? 0 : dy; viewChanged(); }
+}, {passive: false});
+let gestureScale = 1;                      // Safari on the Mac reports trackpad pinches this way
+stage.addEventListener('gesturestart', e => { e.preventDefault(); gestureScale = cam.s; });
+stage.addEventListener('gesturechange', e => { e.preventDefault(); if (picture && !pointers.size) { const p = place(e); zoomAt(gestureScale * e.scale, p.x, p.y); } });
+stage.addEventListener('gestureend', e => e.preventDefault());
+
+/* --------------------------------------------------------------- keyboard */
+bar.addEventListener('keydown', e => {
+  const step = e.shiftKey ? .1 : .02, to = {ArrowLeft: split - step, ArrowDown: split - step, ArrowRight: split + step, ArrowUp: split + step, Home: 0, End: 1}[e.key];
+  if (to === undefined) return;
+  e.preventDefault(); e.stopPropagation(); split = clamp(to, cam.x / stageW, (cam.x + picture.w * cam.s) / stageW); split = clamp(split, 0, 1); redraw();
+});
+stage.addEventListener('keydown', e => {
+  if (e.target !== stage || isFit()) return;
+  const d = {ArrowLeft: [60, 0], ArrowRight: [-60, 0], ArrowUp: [0, 60], ArrowDown: [0, -60]}[e.key];
+  if (d) { e.preventDefault(); cam.x += d[0]; cam.y += d[1]; viewChanged(); }
+});
+const zoomBy = f => picture && glideTo(cam.s * f), zoomFit = () => picture && glideTo(fitScale), zoomFull = () => picture && glideTo(1);
+addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input')) return;
+  const act = {'+': () => zoomBy(1.5), '=': () => zoomBy(1.5), '-': () => zoomBy(1 / 1.5), 0: zoomFit, 1: zoomFull}[e.key];
+  if (act) { e.preventDefault(); act(); }
+});
+$('zoomIn').onclick = () => zoomBy(1.5); $('zoomOut').onclick = () => zoomBy(1 / 1.5);
+$('zoomFit').onclick = zoomFit; $('pct').onclick = zoomFull;
+
+/* ================================================================ loading */
+let loads = 0;
+async function openFile(blob, name) {
+  const mine = ++loads; say();
+  let image;
+  try { image = await createImageBitmap(blob); }
+  catch {
+    const url = URL.createObjectURL(blob);
+    try { image = new Image(); image.src = url; await image.decode(); }
+    catch { if (mine === loads) say('That file is not a picture this browser can open. Try PNG, JPG, WebP or GIF.'); URL.revokeObjectURL(url); return; }
+  }
+  if (mine !== loads) return;
+  const w = image.naturalWidth || image.width, h = image.naturalHeight || image.height;
+  if (!w || !h) { say('That picture has no size of its own. Save it as a PNG first.'); return; }
+  const k = Math.min(1, Math.sqrt(QUALITY.best.pixels / (w * h)));
+  const canvas = makeCanvas(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))), ctx = canvas.getContext('2d', {willReadFrequently: true});
+  ctx.imageSmoothingQuality = 'high'; ctx.drawImage(image, 0, 0, canvas.width, canvas.height); image.close?.();
+  show({canvas, w, h, name, sample: false});
+}
+function show(next) {
+  const px = next.canvas.getContext('2d').getImageData(0, 0, next.canvas.width, next.canvas.height).data;
+  next.opaque = true; for (let i = 3; i < px.length; i += 4) if (px[i] < 255) { next.opaque = false; break; }
+  picture = next; vector = null; split = .5; stageW = 0;
+  $('name').textContent = $('name').title = next.name; $('dim').textContent = `${next.w.toLocaleString()} × ${next.h.toLocaleString()}`;
+  for (const id of ['fShapes', 'fBytes', 'fSecs']) $(id).textContent = '–';
+  const t = $('thumb').getContext('2d'), side = Math.min(next.canvas.width, next.canvas.height); t.clearRect(0, 0, 168, 168); t.imageSmoothingQuality = 'high';
+  t.drawImage(next.canvas, (next.canvas.width - side) / 2, (next.canvas.height - side) / 2, side, side, 0, 0, 168, 168);
+  $('pick').textContent = next.sample ? 'Choose a picture' : 'Choose another';
+  $('pick').classList.toggle('main', next.sample); $('save').classList.toggle('main', !next.sample);
+  if (settings.preset === 'own') { settings.preset = '1'; $('preset-1').checked = true; }
+  fillSize(); measure(); convert();
+}
+$('file').addEventListener('change', e => { const [f] = e.target.files; if (f) openFile(f, f.name); e.target.value = ''; });
+const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+addEventListener('dragenter', e => { if (hasFiles(e)) $('cover').hidden = false; });
+addEventListener('dragover', e => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('cover').hidden = true; });
+addEventListener('drop', e => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); $('cover').hidden = true;
+  const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/'));
+  f ? openFile(f, f.name) : say('That was not a picture file.');
+});
+addEventListener('paste', e => { const f = [...(e.clipboardData?.files || [])].find(f => f.type.startsWith('image/')); if (f) { e.preventDefault(); openFile(f, 'Pasted picture'); } });
+
+/* ================================================================= saving */
+let downloads = null, downloadsKnown = !window.claude?.use;
+if (!downloadsKnown) claude.use('downloads').then(d => { downloads = d; }, () => {}).finally(() => { downloadsKnown = true; });
+const size = () => [Math.round(+$('w').value) || 0, Math.round(+$('h').value) || 0];
+function fillSize() {
+  if (!picture || settings.preset === 'own') return;
+  const k = settings.preset === '4k' ? 3840 / Math.max(picture.w, picture.h) : +settings.preset;
+  $('w').value = Math.max(1, Math.round(picture.w * k)); $('h').value = Math.max(1, Math.round(picture.h * k));
+}
+function refreshActions() {
+  const [w, h] = size(), ready = !!vector && !worker, {label, note} = FORMAT[settings.fmt];
+  $('save').disabled = !(ready && w > 0 && h > 0); $('save').textContent = `Save ${label}`;
+  $('copy').hidden = settings.fmt !== 'svg'; $('copy').disabled = !ready;
+  $('fmtNote').textContent = note; $('qualNote').textContent = QUALITY[settings.qual].note;
+}
+for (const [id, other] of [['w', 'h'], ['h', 'w']]) {
+  $(id).addEventListener('input', () => {
+    settings.preset = 'own'; $('preset-own').checked = true;
+    const v = +$(id).value; if (v > 0 && picture) $(other).value = Math.max(1, Math.round(v * picture[other] / picture[id]));
+    refreshActions();
+  });
+  $(id).addEventListener('focus', e => e.target.select());
+  $(id).addEventListener('blur', () => { if (!(+$(id).value > 0)) { settings.preset = '1'; $('preset-1').checked = true; fillSize(); refreshActions(); } });
+  $(id).addEventListener('keydown', e => { if (e.key === 'Enter') $('save').click(); });
+}
+const svgAt = (w, h) => vector.svg.replace(/ width="\d+" height="\d+"/, ` width="${w}" height="${h}"`);
+async function makeFile(w, h) {            // -> Blob, or a sentence saying why not
+  const {mime} = FORMAT[settings.fmt];
+  if (settings.fmt === 'svg') return new Blob([svgAt(w, h)], {type: mime});
+  if (w > 16384 || h > 16384 || w * h > (touchDevice ? 16.7e6 : 120e6)) return touchDevice ? 'That is too large for this device to draw. Stay under 4096 × 4096, or save an SVG.' : 'That is too large to draw. Choose a smaller size, or save an SVG.';
+  await new Promise(r => setTimeout(r, 30));     // let the button repaint first
+  const canvas = render(w, h, settings.fmt === 'jpg' ? '#fff' : ''), blob = canvas && await new Promise(r => canvas.toBlob(r, mime, .93));
+  if (canvas) canvas.width = canvas.height = 1;  // Safari holds canvas memory otherwise
+  if (!blob) return 'This device could not draw a picture that large. Choose a smaller size, or save an SVG.';
+  return blob.type === mime ? blob : 'This browser cannot write WebP files. Choose PNG or JPG.';
+}
+const SAVE_ERRORS = {
+  rate_limited: 'A save is already waiting. Finish that one first.',
+  too_large: 'That file is too large to save here. Choose a smaller size.',
+  host_unavailable: 'This app cannot save files. Open the page in a browser instead.',
+};
+$('save').onclick = async () => {
+  if ($('save').disabled) return;
+  const [w, h] = size(), ext = settings.fmt; say();
+  $('save').disabled = true; $('save').textContent = 'Preparing…';
+  try {
+    const data = await makeFile(w, h);
+    if (typeof data === 'string') { say(data); return; }
+    const stem = picture.name.replace(/\.[^.]*$/, '').replace(/[^\p{L}\p{N}._ -]+/gu, '-').trim() || 'picture', filename = `${stem}-vector.${ext}`;
+    if (downloads) await downloads.save({filename, data});
+    else if (window.claude?.use) { say(downloadsKnown ? 'Saving is not available in this view. Open the page in a browser, or copy the SVG code.' : 'Saving is still getting ready. Try again in a moment.'); return; }
+    else { const a = Object.assign(document.createElement('a'), {href: URL.createObjectURL(data), download: filename}); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 6e4); }
+    say(`Saved ${FORMAT[ext].label}, ${w} × ${h}, ${bytesText(data.size)}.`, false);
+  } catch (e) {
+    if (e?.code !== 'declined') say(SAVE_ERRORS[e?.code] || 'The file could not be saved. Try again, or copy the SVG code.');
+  } finally { refreshActions(); }
+};
+$('copy').onclick = async () => {
+  const [w, h] = size();
+  try { await navigator.clipboard.writeText(svgAt(w || picture.w, h || picture.h)); $('copy').textContent = 'Copied'; setTimeout(() => { $('copy').textContent = 'Copy code'; }, 1600); }
+  catch { say('The browser blocked copying. Save the SVG instead.'); }
+};
+
+/* =============================================================== controls */
+segmented('qual', QUALITY, () => { refreshActions(); convert(); });
+segmented('fmt', FORMAT, () => { say(); refreshActions(); });
+segmented('preset', PRESET, () => { fillSize(); refreshActions(); if (settings.preset === 'own' && !touchDevice) $('w').focus(); });
+const detail = $('detail'); let detailTimer = 0;
+function showDetail() {
+  const v = settings.detail, text = v < -5 ? 'Much simpler' : v < 0 ? 'Simpler' : v === 0 ? 'Standard' : v <= 5 ? 'Finer' : 'Finest';
+  $('detailText').textContent = text; detail.setAttribute('aria-valuetext', text); detail.style.setProperty('--p', `${(v + 10) * 5}%`);
+}
+detail.value = settings.detail; showDetail();
+detail.addEventListener('input', () => { settings.detail = +detail.value; showDetail(); });
+detail.addEventListener('change', () => { remember(); clearTimeout(detailTimer); detailTimer = setTimeout(convert, 300); });
+detail.addEventListener('dblclick', () => { detail.value = settings.detail = 0; showDetail(); detail.dispatchEvent(new Event('change')); });
+$('cancel').onclick = () => { if (worker) pauseWork('Stopped'); else convert(); };
+refreshActions();
+
+/* ================================================================= sample */
+// Drawn here, so the page opens with something to try.
+{
+  const canvas = makeCanvas(720, 540), x = canvas.getContext('2d', {willReadFrequently: true}); x.scale(1.5, 1.5);
+  const shape = (colour, d) => { x.fillStyle = colour; x.fill(new Path2D(d)); };
+  const sky = x.createLinearGradient(0, 0, 0, 260); sky.addColorStop(0, '#2f7fb8'); sky.addColorStop(1, '#ffd9a0'); x.fillStyle = sky; x.fillRect(0, 0, 480, 360);
+  x.fillStyle = '#fff3c4'; x.beginPath(); x.arc(352, 128, 38, 0, 7); x.fill();
+  shape('#d98f6c', 'M0 214L70 160L128 204L206 130L290 212L350 176L480 226V360H0Z'); shape('#b86a52', 'M206 130L290 212L244 206L226 222L204 188Z');
+  shape('#1d6a72', 'M0 236Q120 214 240 240T480 232V360H0Z'); shape('#14505a', 'M0 292Q160 268 300 300T480 290V360H0Z');
+  shape('#f7f2e4', 'M150 262L236 262L222 286H166Z'); shape('#e8472b', 'M190 254V140Q246 190 244 254Z'); shape('#fff', 'M184 254V160Q142 206 140 254Z'); shape('#3a2418', 'M185 134h4v130h-4Z');
+  x.lineWidth = 2; x.strokeStyle = '#7fc1bd';
+  for (let i = 0; i < 16; i++) { const a = i * 97 % 440, b = 252 + i * 31 % 90; if (Math.abs(a - 180) > 80 || b > 296) x.stroke(new Path2D(`M${a} ${b}q12 -5 26 0`)); }
+  x.strokeStyle = '#2b3340';
+  for (const [a, b] of [[88, 80], [118, 62], [138, 92]]) x.stroke(new Path2D(`M${a - 11} ${b - 4}q7 -3 11 4q4 -7 11 -4`));
+  show({canvas, w: 720, h: 540, name: 'Sample picture', sample: true});
+}

@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Picture to vector</title>
+<meta name="claude:search" content="Image to SVG converter that runs in the browser with WebAssembly. Choose, drop or paste a picture, compare the original with the traced version using a divider, zoom and pan, then save as SVG, PNG, JPG or WebP at any size, including 4K. A large quiet viewing area beside a slim white panel with serif headings. Also called an image tracer, vectorizer or bitmap to vector tool.">
+<!-- styles -->
+</head>
+<body>
+
+<main id="stage" tabindex="0" aria-label="Picture viewer. Plus and minus zoom, 0 fits, arrow keys move.">
+  <canvas id="view" aria-hidden="true"></canvas>
+  <span class="tag" id="tagA" hidden>Original</span>
+  <span class="tag" id="tagB" hidden>Vector</span>
+  <div id="bar" role="slider" tabindex="0" aria-label="Compare original and vector" aria-orientation="horizontal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" hidden>
+    <span id="knob"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7l-5 5 5 5M15 7l5 5-5 5"/></svg></span>
+  </div>
+  <div id="busy" class="float" hidden>
+    <p id="step" role="status"></p>
+    <button id="cancel" type="button">Cancel</button>
+    <div id="track" role="progressbar" aria-label="Conversion" aria-valuemin="0" aria-valuemax="100"><div id="fill"></div></div>
+  </div>
+  <div id="zoom" class="float" role="group" aria-label="Zoom">
+    <button id="zoomOut" type="button" aria-label="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+    <button id="pct" type="button" aria-label="Show at actual size">100%</button>
+    <button id="zoomIn" type="button" aria-label="Zoom in"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
+    <button id="zoomFit" type="button" aria-label="Fit to view"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg></button>
+  </div>
+</main>
+
+<aside id="side" aria-label="Settings">
+  <div id="scroll">
+    <h1>Picture to vector</h1>
+    <div id="pic">
+      <canvas id="thumb" width="168" height="168" aria-hidden="true"></canvas>
+      <div>
+        <p id="name">Sample picture</p>
+        <p class="note" id="dim">480 × 360</p>
+      </div>
+    </div>
+    <div id="choose">
+      <input class="sr" type="file" id="file" accept="image/*">
+      <label class="btn main" id="pick" for="file">Choose a picture</label>
+    </div>
+    <p class="note"><span class="mouse">Or drop or paste one anywhere. </span>It never leaves your device.</p>
+
+    <dl id="facts">
+      <div><dt>Shapes</dt><dd id="fShapes">–</dd></div>
+      <div><dt>SVG size</dt><dd id="fBytes">–</dd></div>
+      <div><dt>Time</dt><dd id="fSecs">–</dd></div>
+    </dl>
+
+    <section aria-labelledby="hTrace">
+      <h2 id="hTrace">Tracing</h2>
+      <div class="field">
+        <div class="row"><label class="name" for="detail">Detail</label><output class="note" id="detailText" for="detail">Standard</output></div>
+        <input type="range" id="detail" min="-10" max="10" step="1" value="0">
+      </div>
+      <fieldset><legend>Quality</legend><div class="seg" id="qual"></div><p class="note" id="qualNote"></p></fieldset>
+    </section>
+
+    <section aria-labelledby="hSave">
+      <h2 id="hSave">Export</h2>
+      <fieldset><legend>Format</legend><div class="seg" id="fmt"></div><p class="note" id="fmtNote"></p></fieldset>
+      <fieldset>
+        <legend>Size in pixels</legend>
+        <div class="seg" id="preset"></div>
+        <div id="dims">
+          <label class="num"><span aria-hidden="true">W</span><input id="w" type="number" inputmode="numeric" min="1" max="16384" aria-label="Width"></label>
+          <span aria-hidden="true">×</span>
+          <label class="num"><span aria-hidden="true">H</span><input id="h" type="number" inputmode="numeric" min="1" max="16384" aria-label="Height"></label>
+        </div>
+      </fieldset>
+    </section>
+  </div>
+  <div id="foot">
+    <p id="msg" role="alert" hidden></p>
+    <div id="acts">
+      <button class="btn" id="save" type="button" disabled>Save SVG</button>
+      <button class="btn" id="copy" type="button" disabled>Copy code</button>
+    </div>
+  </div>
+</aside>
+
+<div id="cover" hidden>Drop to convert</div>
+
+<!-- script -->
+</body>
+</html>
