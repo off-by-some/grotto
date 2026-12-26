@@ -1,8 +1,12 @@
-// Editing a traced SVG: select, group, merge, recolor, remove.  Pure functions: no page, no engine.
+// Editing a traced SVG: select, group, recolor, remove.  Pure functions: no page, no engine.
 //
 // The engine writes neighbours with exactly the same curve between them, once in each
 // direction.  So joining shapes needs no geometry: a curve that is passed both ways lies
 // inside the union and cancels, and what is left is the outline, to the last digit.
+//
+// Grouping merges whatever can merge without changing the look: shapes in the same group with
+// the same solid color and opacity, touching or not, become one path.  Traced shapes tile the
+// picture and never overlap, so no color can lie between two others and drawing order is free.
 
 import { fromHex, toLab } from './palette.js';
 
@@ -13,7 +17,7 @@ const short = hex => hex[1] === hex[2] && hex[3] === hex[4] && hex[5] === hex[6]
 // A doc holds what never changes: every curve once, in tenths, and the gradients.
 // A state holds the shapes and groups. States are never altered, only replaced, so undo keeps old ones.
 //   shape {loops, d, box, area, paint, alpha, group, parts}   loops: signed curve numbers from 1; minus runs backwards
-//   group {id, name}
+//   group {id, name, hidden, parent}         parent: the group it sits in, or null
 export function readDoc(svg) {
   const [, open, line] = svg.match(/^(<svg [^>]*>)[\s\S]*?stroke-width="([\d.]+)"/);
   const doc = {open, line, byColor: svg.includes('\n<g>\n'), gradients: {}, colors: {}, curves: [], first: null};
@@ -71,18 +75,25 @@ function step(doc, n) {                    // one curve as text, a line where it
 }
 const outline = (doc, loops) => loops.map(loop => row('M', points(doc, loop[0]).slice(0, 2)) + loop.map(n => step(doc, n)).join('') + 'z').join('');
 
-export function writeSvg(doc, {shapes, groups}) {
-  const units = groups.map(g => ({g, shapes: []})), of = new Map(units.map(u => [u.g.id, u]));
+const attr = text => text.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+export function writeSvg(doc, state) {
+  const {shapes, groups} = shown(state), root = {list: []}, nodes = new Map(groups.map(g => [g.id, {g, list: []}]));
+  for (const node of nodes.values()) (nodes.get(node.g.parent) || root).list.push(node);
   for (const s of shapes) {
-    const key = s.group ?? (doc.byColor ? `${s.paint} ${s.alpha}` : s); let u = of.get(key);
-    if (!u) { of.set(key, u = {shapes: []}); units.push(u); }
-    u.shapes.push(s);
+    let into = nodes.get(s.group);
+    if (!into) {                           // loose shapes keep the engine's layout: with a palette, one plain <g> per color
+      const key = doc.byColor ? `${s.paint} ${s.alpha}` : null; into = key ? nodes.get(key) : root;
+      if (!into) { nodes.set(key, into = {list: []}); root.list.push(into); }
+    }
+    into.list.push(s);
   }
-  for (const u of units) { u.shapes.sort((p, q) => q.area - p.area); u.area = u.shapes.reduce((sum, s) => sum + s.area, 0); }
-  units.sort((p, q) => q.area - p.area);
+  const order = [];
+  const weigh = node => { if (node.list) node.area = node.list.reduce((sum, n) => sum + weigh(n), 0); return node.area; };
+  const sort = node => { if (!node.list) { order.push(node); return; } node.list.sort((p, q) => q.area - p.area).forEach(sort); };
+  weigh(root); sort(root);
 
   // Under the shapes, the lower of two neighbours also draws their shared edge, so no seam shows.
-  const order = units.flatMap(u => u.shapes), ahead = new Int32Array(doc.curves.length + 1).fill(-1), behind = ahead.slice(), under = [];
+  const ahead = new Int32Array(doc.curves.length + 1).fill(-1), behind = ahead.slice(), under = [];
   order.forEach((s, i) => { for (const loop of s.loops) for (const n of loop) (n > 0 ? ahead : behind)[Math.abs(n)] = i; });
   order.forEach((s, i) => {
     if (s.alpha < 1) return;
@@ -92,7 +103,7 @@ export function writeSvg(doc, {shapes, groups}) {
       if (want) d += (on ? '' : row('M', points(doc, n).slice(0, 2))) + step(doc, n);
       on = want;
     } }
-    if (d) under.push(`<path stroke="${s.paint}" d="${d}"/>\n`);
+    if (d) under.push(`<path stroke="${s.paint}" d="${d}"${nodes.get(s.group)?.g ? ` data-seam="${attr(nodes.get(s.group).g.name)}"` : ''}/>\n`);
   });
 
   const taken = new Set(Object.values(doc.gradients).map(g => g.match(/id="([^"]+)"/)[1]));
@@ -101,14 +112,35 @@ export function writeSvg(doc, {shapes, groups}) {
     for (let i = 2; taken.has(id); i++) id = `${stem}-${i}`;
     taken.add(id); return ` id="${id}"`;
   };
-  const path = (s, id = '') => `<path fill="${s.paint}" d="${s.d}"${s.alpha < 1 ? ` fill-opacity="${s.alpha}"` : ''}${id}/>\n`;
-  const body = units.map(({g, shapes: list}) => g && list.length === 1 ? path(list[0], name(g.name))
-    : g || doc.byColor ? `<g${g ? name(g.name) : ''}>\n${list.map(s => path(s)).join('')}</g>\n` : list.map(s => path(s)).join(''));
+  // everything directly in a group, shapes and subgroups alike, carries the group's name as data-id
+  const print = (node, tag = '') => {
+    if (!node.list) return `<path fill="${node.paint}" d="${node.d}"${node.alpha < 1 ? ` fill-opacity="${node.alpha}"` : ''}${tag}/>\n`;
+    if (!node.list.length) return '';
+    return `<g${node.g ? name(node.g.name) : ''}${tag}>\n${node.list.map(n => print(n, node.g ? ` data-id="${attr(node.g.name)}"` : '')).join('')}</g>\n`;
+  };
+  const body = root.list.map(n => print(n));
   const used = new Set(shapes.map(s => s.paint)), defs = Object.keys(doc.gradients).filter(url => used.has(url)).map(url => doc.gradients[url] + '\n');
   return `${doc.open}\n<defs>\n${defs.join('')}</defs>\n<g fill="none" stroke-width="${doc.line}">\n${under.join('')}</g>\n${body.join('')}</svg>\n`;
 }
 
 /* ---------------------------------------------------------------- selecting */
+const trees = new WeakMap(), views = new WeakMap();
+function treeOf({groups}) {                // group id -> the ids from the outermost group down to it
+  let tree = trees.get(groups); if (tree) return tree;
+  const by = new Map(groups.map(g => [g.id, g])); trees.set(groups, tree = {by, chain: new Map()});
+  for (const g of groups) { const ids = []; for (let up = g; up; up = by.get(up.parent)) ids.unshift(up.id); tree.chain.set(g.id, ids); }
+  return tree;
+}
+export const chainOf = (state, id) => treeOf(state).chain.get(id) || [];
+export const members = (state, id) => { const {chain} = treeOf(state); return state.shapes.filter(s => s.group !== null && chain.get(s.group).includes(id)); };
+export const isAway = (state, id) => { const {by} = treeOf(state); return chainOf(state, id).some(up => by.get(up).hidden); };
+export function shown(state) {             // the same state without its hidden groups
+  if (!state.groups.some(g => g.hidden)) return state;
+  if (!views.has(state)) { const away = new Set(state.groups.filter(g => isAway(state, g.id)).map(g => g.id)); views.set(state, {...state, shapes: state.shapes.filter(s => !away.has(s.group)), groups: state.groups.filter(g => !away.has(g.id))}); }
+  return views.get(state);
+}
+// What a click on a shape means: its outermost group, or one level further in once a group has been entered.
+export function unitOf(state, shape, entered = null) { const chain = chainOf(state, shape.group); return chain[chain.indexOf(entered) + 1] ?? null; }
 export const colorOf = (doc, shape) => doc.colors[shape.paint] || full(shape.paint);
 const labs = new Map();
 const lab = hex => { if (!labs.has(hex)) labs.set(hex, toLab(fromHex(hex))); return labs.get(hex); };
@@ -120,9 +152,13 @@ function alike(doc, p, q, reach) {         // reach: distance in CIELAB; 0 wants
   return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= reach;
 }
 export const sameColor = (doc, state, shape, reach = 0) => state.shapes.filter(s => alike(doc, shape, s, reach));
-export function withGroups(state, list) {  // a grouped shape brings the rest of its group
-  const ids = new Set(list.map(s => s.group).filter(id => id !== null)), picked = new Set(list);
-  return state.shapes.filter(s => picked.has(s) || ids.has(s.group));
+export function withGroups(state, list, entered = null) {   // shapes grow to the groups a click on them would take
+  const picked = new Set(list), ids = new Set(list.map(s => unitOf(state, s, entered)).filter(id => id !== null));
+  return state.shapes.filter(s => picked.has(s) || (s.group !== null && chainOf(state, s.group).some(id => ids.has(id))));
+}
+function wholeGroups(state, picked) {      // the outermost groups that lie entirely in the selection
+  const partly = new Set(state.shapes.filter(s => !picked.has(s)).flatMap(s => chainOf(state, s.group)));
+  return state.groups.filter(g => !partly.has(g.id) && (g.parent === null || partly.has(g.parent)));
 }
 export const inside = (state, [l, t, r, b]) => state.shapes.filter(({box}) => box[0] >= l && box[1] >= t && box[2] <= r && box[3] <= b);
 
@@ -144,32 +180,43 @@ function join(doc, list) {                 // one shape from several, in the pai
   }
   return measured(doc, {...list[0], loops, d: outline(doc, loops), parts: list.flatMap(s => s.parts || [s])});
 }
-function tidy(doc, state, id, reach, seed) {   // inside a group, one color is one shape; the seed's color is matched first
-  const heaps = [], near = seed ? s => alike(doc, seed, s, reach) : () => false;
-  let first = null;
+function tidy(doc, state, id) {            // inside a group, one color is one shape
+  const heaps = new Map();
   for (const s of state.shapes.filter(s => s.group === id).sort((p, q) => q.area - p.area)) {
-    if (near(s)) { first ? first.push(s) : heaps.push(first = [s]); continue; }
-    const heap = heaps.find(h => h !== first && alike(doc, h[0], s, reach)); heap ? heap.push(s) : heaps.push([s]);
+    const key = `${s.paint} ${s.alpha}`; heaps.has(key) ? heaps.get(key).push(s) : heaps.set(key, [s]);
   }
-  const made = heaps.map(h => join(doc, h));
-  return {state: {...state, shapes: [...state.shapes.filter(s => s.group !== id), ...made]}, made};
+  return {...state, shapes: [...state.shapes.filter(s => s.group !== id), ...[...heaps.values()].map(h => join(doc, h))]};
 }
-const prune = state => { const ids = new Set(state.shapes.map(s => s.group)); return {...state, groups: state.groups.filter(g => ids.has(g.id))}; };
+function prune(state) {                    // groups left with nothing in them go
+  const used = new Set(state.shapes.flatMap(s => chainOf(state, s.group))); return {...state, groups: state.groups.filter(g => used.has(g.id))};
+}
 
-export function group(doc, state, list, reach = 0, seed = null) {
-  const id = 1 + Math.max(0, ...state.groups.map(g => g.id)), names = new Set(state.groups.map(g => g.name)), picked = new Set(list);
-  let n = 1; while (names.has(`Group ${n}`)) n++;
-  const next = {...state, shapes: state.shapes.map(s => picked.has(s) ? {...s, group: id} : s), groups: [...state.groups, {id, name: `Group ${n}`}]};
-  const {state: done, made} = tidy(doc, next, id, reach, seed);
-  return {state: prune(done), picked: made};
+export const canGroup = (state, list) => { const picked = new Set(list), whole = wholeGroups(state, picked); return !!list.length && (whole.length !== 1 || members(state, whole[0].id).length < picked.size); };
+export function group(doc, state, list) {  // whole groups become subgroups; a single one takes in the loose shapes instead
+  if (!canGroup(state, list)) return {state, picked: list, id: null};
+  const picked = new Set(list), whole = wholeGroups(state, picked), within = new Set(whole.flatMap(g => members(state, g.id))), loose = new Set(list.filter(s => !within.has(s)));
+  let id = whole[0]?.id, {groups} = state;
+  if (whole.length !== 1) {
+    const homes = new Set([...whole.map(g => g.parent), ...[...loose].map(s => s.group)]), parent = homes.size === 1 ? [...homes][0] : null, names = new Set(groups.map(g => g.name));
+    let n = 1; while (names.has(`Group ${n}`)) n++;
+    id = 1 + Math.max(0, ...groups.map(g => g.id));
+    groups = [...groups.map(g => whole.includes(g) ? {...g, parent: id} : g), {id, name: `Group ${n}`, hidden: false, parent}];
+  }
+  const done = prune(tidy(doc, {...state, groups, shapes: state.shapes.map(s => loose.has(s) ? {...s, group: id} : s)}, id));
+  return {state: done, picked: members(done, id), id};
 }
-export function ungroup(state, list) {     // the pieces come back as they were
-  const ids = new Set(list.map(s => s.group).filter(id => id !== null)), picked = [];
+export function ungroup(doc, state, list) {   // one level: subgroups move out, merged shapes come apart again
+  const whole = wholeGroups(state, new Set(list)), {by} = treeOf(state), gone = new Map((whole.length ? whole : [...new Set(list.map(s => s.group))].filter(id => id !== null).map(id => by.get(id))).map(g => [g.id, g.parent]));
+  const up = id => { while (gone.has(id)) id = gone.get(id); return id; }, out = new Set(), homes = new Set();
   const shapes = state.shapes.flatMap(s => {
-    if (!ids.has(s.group)) return [s];
-    const out = (s.parts || [s]).map(p => ({...p, group: null})); picked.push(...out); return out;
+    if (!gone.has(s.group)) { if (chainOf(state, s.group).some(id => gone.has(id))) out.add(s); return [s]; }
+    const home = up(s.group), parts = (s.parts || [s]).map(p => ({...p, group: home}));
+    if (home === null) for (const p of parts) out.add(p); else homes.add(home);
+    return parts;
   });
-  return {state: prune({...state, shapes}), picked};
+  let next = {...state, shapes, groups: state.groups.filter(g => !gone.has(g.id)).map(g => gone.has(g.parent) ? {...g, parent: up(g.parent)} : g)};
+  for (const home of homes) { next = tidy(doc, next, home); for (const s of members(next, home)) out.add(s); }
+  next = prune(next); return {state: next, picked: next.shapes.filter(s => out.has(s))};
 }
 export function recolor(doc, state, list, hex) {
   const chosen = new Set(list), paint = short(hex), marked = new Set();
@@ -179,12 +226,13 @@ export function recolor(doc, state, list, hex) {
   })};
   for (const id of new Set(list.map(s => s.group))) {
     if (id === null) continue;
-    const {state: done, made} = tidy(doc, next, id, 0); next = done;
-    for (const s of made) if (s.paint === paint) marked.add(s);
+    next = tidy(doc, next, id); for (const s of next.shapes) if (s.group === id && s.paint === paint) marked.add(s);
   }
   return {state: next, picked: next.shapes.filter(s => marked.has(s))};
 }
 export function remove(state, list) {
   const gone = new Set(list); return {state: prune({...state, cut: true, shapes: state.shapes.filter(s => !gone.has(s))}), picked: []};
 }
+export const pieces = list => list.reduce((n, s) => n + (s.parts?.length || 1), 0);
+export const setHidden = (state, id, hidden) => ({...state, groups: state.groups.map(g => g.id === id ? {...g, hidden} : g)});
 export const rename = (state, id, name) => ({...state, groups: state.groups.map(g => g.id === id ? {...g, name} : g)});

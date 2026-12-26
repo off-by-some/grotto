@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { colorOf, group, inside, readDoc, recolor, remove, rename, sameColor, ungroup, withGroups, writeSvg } from '../src/edit.js';
+import { canGroup, chainOf, colorOf, group, inside, members, pieces, readDoc, recolor, remove, rename, sameColor, setHidden, shown, ungroup, withGroups, writeSvg } from '../src/edit.js';
 
 // Four tiles written the way the engine writes them: neighbours share an edge, once each way.
 //   red | blue      0-10, 10-20 across, 0-10 down; the edge between them is a curve
@@ -36,7 +36,8 @@ test('grouping one color makes one path without the shared edge', () => {
   assert.equal(total(state), 400);
   const made = paths(writeSvg(doc, state)).filter((p) => p.fill === '#e00');
   assert.equal(made.length, 1);
-  assert.match(made[0].rest, / id="Group-1"/);
+  assert.match(made[0].rest, / data-id="Group 1"/);
+  assert.match(writeSvg(doc, state), /<g id="Group-1">\n<path fill="#e00"/);
 });
 
 test('shapes that do not touch still become one path', () => {
@@ -62,7 +63,7 @@ test('ungrouping brings the pieces back, regrouping included', () => {
   const once = group(doc, doc.first, [a, c]);
   const twice = group(doc, once.state, [...once.picked, once.state.shapes.find((s) => s.paint === b.paint)]);
   assert.equal(twice.state.groups.length, 1);
-  const { state, picked } = ungroup(twice.state, twice.picked);
+  const { state, picked } = ungroup(doc, twice.state, twice.picked);
   assert.equal(picked.length, 3);
   assert.equal(state.groups.length, 0);
   assert.deepEqual(state.shapes.map((s) => s.d).sort(), doc.first.shapes.map((s) => s.d).sort());
@@ -92,11 +93,55 @@ test('group names become safe, unique ids', () => {
   assert.deepEqual([...writeSvg(doc, state).matchAll(/ id="([^"]+)"/g)].map((m) => m[1]), ['Big-beak', 'Big-beak-2']);
 });
 
-test('a color selection becomes one shape, whichever shape it grew from', () => {
-  const doc = readDoc(svg);
-  let state = doc.first;                   // three greys, the outer two too far apart to match each other
-  for (const [i, hex] of [[0, '#606060'], [1, '#707070'], [2, '#808080']]) ({ state } = recolor(doc, state, [state.shapes[i]], hex));
-  const seed = state.shapes[1], list = sameColor(doc, state, seed, 8);
-  assert.equal(list.length, 3);
-  assert.equal(group(doc, state, list, 8, seed).picked.length, 1);
+test('grouping never changes a color: near shades and gradients stay apart', () => {
+  const doc = readDoc(svg), { state } = recolor(doc, doc.first, [doc.first.shapes[0]], '#ef0000'), reds = sameColor(doc, state, state.shapes[0], 8);
+  assert.equal(reds.length, 2);
+  const grouped = group(doc, state, reds);
+  assert.deepEqual(grouped.picked.map((s) => s.paint).sort(), ['#e00', '#ef0000']);
+  const clear = { ...doc.first, shapes: doc.first.shapes.map((s, i) => (i ? s : { ...s, alpha: 0.5 })) };
+  assert.equal(group(doc, clear, [clear.shapes[0], clear.shapes[2]]).picked.length, 2);
+});
+
+test('a whole group takes in loose shapes, merges them and keeps its name', () => {
+  const doc = readDoc(svg), [red, blue, red2] = doc.first.shapes;
+  let { state, picked } = group(doc, doc.first, [red, blue]);
+  state = rename(state, state.groups[0].id, 'Mountains');
+  assert.equal(canGroup(state, picked), false);
+  ({ state, picked } = group(doc, state, [...picked, state.shapes.find((s) => s.d === red2.d)]));
+  assert.equal(picked.length, 2);
+  assert.equal(pieces(picked), 3);
+  assert.deepEqual(state.groups.map((g) => g.name), ['Mountains']);
+});
+
+test('grouping groups nests them, one level at a time', () => {
+  const doc = readDoc(svg), [a, b, c] = doc.first.shapes, find = (state, shape) => state.shapes.find((s) => s.d === shape.d);
+  const sail = group(doc, doc.first, [a, b]), hull = group(doc, sail.state, [find(sail.state, c)]);
+  const boat = group(doc, hull.state, hull.state.shapes);
+  let state = rename(rename(rename(boat.state, sail.id, 'Sail'), hull.id, 'Hull & "co"'), boat.id, 'Boat');
+  assert.equal(boat.picked.length, 4);     // the two reds sit in different subgroups, so both stay
+  assert.deepEqual(chainOf(state, sail.id), [boat.id, sail.id]);
+  const out = writeSvg(doc, state);
+  assert.match(out, /<g id="Boat">\n/);
+  assert.match(out, /<g id="Sail" data-id="Boat">\n<path [^>]*data-id="Sail"\/>/);
+  assert.match(out, /<g id="Hull-co" data-id="Boat">\n<path [^>]*data-id="Hull &#38; &#34;co&#34;"\/>/);
+  assert.equal(out.match(/<g/g).length, out.match(/<\/g>/g).length);
+  const red = find(state, a);              // each click goes one level further in
+  assert.equal(withGroups(state, [red]).length, 4);
+  assert.equal(withGroups(state, [red], boat.id).length, 2);
+  assert.equal(withGroups(state, [red], sail.id).length, 1);
+  const open = ungroup(doc, state, state.shapes);
+  assert.deepEqual(open.state.groups.map((g) => [g.name, g.parent]), [['Sail', null], ['Hull & "co"', null]]);
+  assert.equal(open.picked.length, 4);
+  const inner = ungroup(doc, state, members(state, sail.id));
+  assert.equal(inner.state.groups.length, 2);
+  assert.equal(find(inner.state, a).group, boat.id);
+  assert.equal(shown(setHidden(state, boat.id, true)).shapes.length, 0);
+});
+
+test('hidden groups stay out of the file and come back', () => {
+  const doc = readDoc(svg), { state } = group(doc, doc.first, [doc.first.shapes[0]]), away = setHidden(state, state.groups[0].id, true);
+  assert.equal(shown(away).shapes.length, 3);
+  assert.equal(paths(writeSvg(doc, away)).length, 3);
+  assert.doesNotMatch(writeSvg(doc, away), /Group-1/);
+  assert.equal(writeSvg(doc, setHidden(away, state.groups[0].id, false)), writeSvg(doc, state));
 });

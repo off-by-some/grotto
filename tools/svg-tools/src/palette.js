@@ -23,6 +23,12 @@ export function readHex(text) {            // "F80", "#ff8800" -> "#ff8800"; any
   const m = text.trim().match(/^#?([\da-f]{3}|[\da-f]{6})$/i);
   return m && '#' + (m[1].length === 3 ? [...m[1]].map(c => c + c).join('') : m[1]).toLowerCase();
 }
+export function toHsv([r, g, b]) {         // hue in degrees, the others 0 to 1
+  const top = Math.max(r, g, b), d = top - Math.min(r, g, b);
+  const h = !d ? 0 : top === r ? (g - b) / d : top === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [(h * 60 + 360) % 360, top && d / top, top / 255];
+}
+export const fromHsv = ([h, s, v]) => [5, 3, 1].map(n => { const k = (n + h / 60) % 6; return Math.round(255 * v * (1 - s * Math.max(0, Math.min(k, 4 - k, 1)))); });
 const gap = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2;
 
 // A few hundred representative colours with their weight.  Flat areas count most, because

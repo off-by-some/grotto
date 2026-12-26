@@ -1,6 +1,6 @@
 import ENGINE_WASM from './engine.cpp'; // compiled to WebAssembly by build.mjs
-import { colorOf, group, inside, readDoc, recolor, remove, rename, sameColor, ungroup, withGroups, writeSvg } from './edit.js';
-import { MAX_COLORS, MIN_COLORS, fromHex, missingColor, readHex, sampleColors, suggestPalettes, toHex } from './palette.js';
+import { canGroup, chainOf, colorOf, group, inside, isAway, members, pieces, readDoc, recolor, remove, rename, sameColor, setHidden, shown, ungroup, unitOf, withGroups, writeSvg } from './edit.js';
+import { MAX_COLORS, MIN_COLORS, fromHex, fromHsv, missingColor, readHex, sampleColors, suggestPalettes, toHex, toHsv, toLab } from './palette.js';
 
 /* ================================================================ helpers */
 const $ = id => document.getElementById(id);
@@ -231,7 +231,7 @@ function draw() {
   const {width, height} = $('view');
   view.setTransform(1, 0, 0, 1, 0, 0); view.clearRect(0, 0, width, height);
   if (!picture) return;
-  const box = pictureBox(), ready = !!vector?.bitmap && !picking;
+  const box = pictureBox(), ready = !!vector?.bitmap && (!picking || editing);
   const left = Math.max(0, cam.x), right = Math.min(stageW, cam.x + picture.w * cam.s);
   const top = Math.max(0, cam.y), bottom = Math.min(stageH, cam.y + picture.h * cam.s);
   barAt = !ready ? right : editing ? left : clamp(split * stageW, left, right);
@@ -266,6 +266,7 @@ function measure() {
   if (!picture || !stageW) return;
   const pad = Math.min(PAD, stageW * .04);
   fitScale = Math.min((stageW - pad * 2) / picture.w, (stageH - pad * 2) / picture.h);
+  if (editing) homeLayers();
   if (wasFit) cam.s = fitScale; else { cam.s = Math.max(cam.s, fitScale); cam.x = stageW / 2 - midX * cam.s; cam.y = stageH / 2 - midY * cam.s; }
   if (frame) { cancelAnimationFrame(frame); frame = 0; }
   viewChanged(); draw();                   // same frame, so resizing never flashes
@@ -278,7 +279,7 @@ let mode = '', grab = 0, travelled = 0, lastTap = {t: 0, x: 0, y: 0};
 const place = e => { const r = stage.getBoundingClientRect(); return {x: e.clientX - r.left, y: e.clientY - r.top}; };
 
 stage.addEventListener('pointerdown', e => {
-  if (!picture || (e.button && !(editing && e.button === 1)) || e.target.closest('button, #busy')) return;
+  if (!picture || (e.button && !(editing && e.button === 1)) || e.target.closest('button, .float')) return;
   const p = place(e), onBar = !!e.target.closest('#bar');
   if (picking) {
     e.preventDefault(); if (pointers.size) return;
@@ -295,7 +296,7 @@ stage.addEventListener('pointerdown', e => {
 });
 stage.addEventListener('pointermove', e => {
   if (picking) { if (e.pointerType === 'mouse' || pointers.has(e.pointerId)) aimAt(place(e), e.pointerType); return; }
-  const was = pointers.get(e.pointerId); if (!was) { if (editing && e.pointerType === 'mouse') hover(place(e)); return; }
+  const was = pointers.get(e.pointerId); if (!was) { if (editing && e.pointerType === 'mouse' && !e.target.closest('#layers')) hover(e.target.closest('.float') ? null : place(e)); return; }
   const p = place(e); pointers.set(e.pointerId, p); travelled += Math.hypot(p.x - was.x, p.y - was.y);
   if (mode === 'pick') { if (travelled > 4) { marquee = [pickFrom, p]; redraw(); } }
   else if (mode === 'slide') { split = clamp((p.x - grab) / stageW, 0, 1); redraw(); }
@@ -323,7 +324,7 @@ function release(e) {
 stage.addEventListener('pointerup', release);
 stage.addEventListener('pointercancel', release);
 stage.addEventListener('pointerleave', () => { if (!pointers.size) { $('loupe').hidden = true; hover(null); } });
-for (const type of ['dragstart', 'selectstart']) stage.addEventListener(type, e => e.preventDefault());
+for (const type of ['dragstart', 'selectstart']) stage.addEventListener(type, e => { if (!e.target.closest?.('input')) e.preventDefault(); });
 stage.addEventListener('contextmenu', e => { if (touchDevice) e.preventDefault(); });
 
 /* ---------------------------------------------- wheel, trackpad and pinch */
@@ -331,7 +332,7 @@ stage.addEventListener('contextmenu', e => { if (touchDevice) e.preventDefault()
 // A gesture keeps the kind it started with, so momentum never flips mid-way.
 let wheelEnd = 0, wheelIsMouse = false;
 stage.addEventListener('wheel', e => {
-  if (!picture) return;
+  if (!picture || e.target.closest('#layers')) return;
   e.preventDefault(); cancelAnimationFrame(glide);
   if (e.timeStamp - wheelEnd > 180) wheelIsMouse = e.deltaMode !== 0 || (!e.deltaX && Math.abs(e.deltaY) >= 50 && Math.abs(e.wheelDeltaY || 0) % 120 === 0);
   wheelEnd = e.timeStamp;
@@ -579,9 +580,10 @@ function stopPicking() {
 }
 const LENS = 11;                           // pixels across the magnifier
 function aimAt(p, pointer) {
-  const {canvas} = picture, x = Math.floor((p.x - cam.x) / cam.s * canvas.width / picture.w), y = Math.floor((p.y - cam.y) / cam.s * canvas.height / picture.h);
+  const canvas = editing ? vector.bitmap : picture.canvas, x = Math.floor((p.x - cam.x) / cam.s * canvas.width / picture.w), y = Math.floor((p.y - cam.y) / cam.s * canvas.height / picture.h);
   const inside = x >= 0 && y >= 0 && x < canvas.width && y < canvas.height, px = inside && canvas.getContext('2d').getImageData(x, y, 1, 1).data;
   aimed = px && px[3] > 127 ? toHex([px[0], px[1], px[2]]) : null;
+  if (editing) { const shape = aimed && shapeAt(p); if (shape && /^#/.test(shape.paint)) aimed = colorOf(edit.doc, shape); setTint(aimed); }   // the shape's own color, not a blurred edge
   $('loupe').hidden = !aimed; if (!aimed) return;
   const lens = $('lens').getContext('2d'), size = $('lens').width, cell = size / LENS, half = (LENS - 1) / 2;
   lens.clearRect(0, 0, size, size); lens.imageSmoothingEnabled = false; lens.drawImage(canvas, x - half, y - half, LENS, LENS, 0, 0, size, size);
@@ -596,7 +598,8 @@ function aimAt(p, pointer) {
 }
 function takeAim() {
   const hex = aimed; if (!hex) return;
-  stopPicking(); if (hex === palette[chosen].hex) return;
+  stopPicking(); if (editing) { inkOnce(hex); setMixer(hex); return; }
+  if (hex === palette[chosen].hex) return;
   keepStep(); setColor(hex); changed();
 }
 $('dropper').onclick = () => { if (picking) stopPicking(); else startPicking(); };
@@ -604,167 +607,358 @@ $('aimOff').onclick = stopPicking;
 
 /* ================================================================ editing */
 // Shapes are picked on the canvas and changed in edit.js; the SVG text is then written anew.
-let edit = null;                           // {doc, state, picked, past, future, base, saved}; base: the traced vector
+// Everything about to happen is drawn first: what a click would select, and what a color would do.
+let edit = null;                           // {doc, state, picked, entered, past, future, base, saved, added, open}; base: the traced vector; entered: the group being worked in
 let editing = false, tool = 'shape', spaceHeld = false;
-let marquee = null, pickFrom = null, hovered = null, seed = null;   // seed: the shape a color selection grew from
-let inkStart = null, inkFrame = 0, outlines = null;
-const mac = /Mac|iP/.test(navigator.platform);
+let marquee = null, pickFrom = null, seed = null;             // seed: the shape a color selection grew from
+let hovered = null, lately = null, offered = null;            // the shape under the pointer, the last such shape, and {list, path, why} drawn as a preview
+let outlines = null, pickedBox = null, tint = null;           // tint: a color shown on the selection but not applied yet
+const mac = /Mac|iP/.test(navigator.platform), CMD = mac ? '⌘' : 'Ctrl+', SHIFT = mac ? '⇧' : 'Shift+';
 const edited = () => !!edit && edit.state !== edit.doc.first, unsaved = () => edited() && edit.saved !== edit.state;
 const handed = () => tool === 'hand' || spaceHeld;
 const reach = () => vector.limited ? 0 : settings.reach;      // a palette has exact colors already
+const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
 
 const pathOf = (cache => shape => { let p = cache.get(shape); if (!p) cache.set(shape, p = new Path2D(shape.d)); return p; })(new WeakMap());
+const pathOfAll = list => { const all = new Path2D(); for (const s of list) all.addPath(pathOf(s)); return all; };
 const inPicture = p => [(p.x - cam.x) / cam.s * vector.vw / picture.w, (p.y - cam.y) / cam.s * vector.vh / picture.h];
 function shapeAt(p) {
   const [x, y] = inPicture(p); view.setTransform(1, 0, 0, 1, 0, 0);
-  return edit.state.shapes.find(s => s.box[0] <= x && s.box[1] <= y && s.box[2] >= x && s.box[3] >= y && view.isPointInPath(pathOf(s), x, y)) || null;
+  return shown(edit.state).shapes.find(s => s.box[0] <= x && s.box[1] <= y && s.box[2] >= x && s.box[3] >= y && view.isPointInPath(pathOf(s), x, y)) || null;
 }
-function reachedFrom(shape, one) {         // what a click on this shape means with the tool in hand
-  if (tool === 'color') return sameColor(edit.doc, edit.state, shape, reach());
-  return one ? [shape] : withGroups(edit.state, [shape]);
+function reachedFrom(shape, entered = edit.entered) {   // what a click on this shape means with the tool in hand
+  return tool === 'color' ? sameColor(edit.doc, shown(edit.state), shape, reach()) : withGroups(edit.state, [shape], entered);
 }
-function select(list) { commitInk(); edit.picked = new Set(list); outlines = null; showEdit(); redraw(); }
+let running = '';                          // a slider being dragged: its many selections are one step to undo
+function select(list, {entered = null, run = ''} = {}) {
+  const next = new Set(list), same = next.size === edit.picked.size && [...next].every(s => edit.picked.has(s));
+  if (!same && !(run && run === running)) record('selection');
+  running = run; edit.picked = next; edit.entered = entered; outlines = tint = null; closeInks(); showEdit(); redraw();
+}
 function pickAt(e, p) {
   const again = e.timeStamp - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 6 && !marquee;
   lastTap = {t: e.timeStamp, ...p};
-  let list;
+  let list, {entered} = edit;
   if (marquee) {
     const [a, b] = marquee.map(inPicture); marquee = null;
-    list = inside(edit.state, [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
-    list = tool === 'color' ? [...new Set(list.flatMap(s => reachedFrom(s)))] : withGroups(edit.state, list); seed = null;
-    if (!e.altKey && (e.shiftKey || e.metaKey || e.ctrlKey)) { select([...edit.picked, ...list]); return; }
+    list = inside(shown(edit.state), [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
+    list = tool === 'color' ? [...new Set(list.flatMap(s => reachedFrom(s)))] : withGroups(edit.state, list, edit.entered); seed = null;
+    if (!e.altKey && (e.shiftKey || e.metaKey || e.ctrlKey)) { select([...edit.picked, ...list], {entered}); return; }
   } else {
     const shape = shapeAt(p); seed = tool === 'color' ? shape : null;
-    list = shape ? reachedFrom(shape, again && !e.shiftKey) : [];
+    if (tool === 'shape') {                // a double click goes one group further in; a click elsewhere comes back out
+      if (!shape || !chainOf(edit.state, shape.group).includes(entered)) entered = null;
+      if (again && shape && !e.shiftKey) entered = unitOf(edit.state, shape, entered) ?? entered;
+    } else entered = null;
+    list = shape ? reachedFrom(shape, entered) : [];
     if (!e.altKey && (e.shiftKey || e.metaKey || e.ctrlKey || e.pointerType === 'touch')) {      // add, or take out what was already in
       const next = new Set(edit.picked), out = next.has(shape); for (const s of list) out ? next.delete(s) : next.add(s);
-      select(next); return;
+      select(next, {entered}); return;
     }
   }
-  if (e.altKey) { const next = new Set(edit.picked); for (const s of list) next.delete(s); select(next); } else select(list);
+  if (e.altKey) { const next = new Set(edit.picked); for (const s of list) next.delete(s); select(next, {entered}); } else select(list, {entered});
 }
+
+/* previews */
+function offer(list, why = '') { offered = list?.length ? {list, why, path: pathOfAll(list)} : null; showGuide(); redraw(); }
 function hover(p) {
-  const next = p && !handed() ? shapeAt(p) : null; if (next === hovered) return;
-  hovered = next; if (editing) redraw();
+  const next = p && editing && !handed() ? shapeAt(p) : null; if (next === hovered) return;
+  hovered = next; if (next) lately = next;
+  if (editing) offer(next && reachedFrom(next), 'point');
 }
+function setTint(hex) { if (tint === hex) return; tint = hex; redraw(); }
 const PICK = '#1677ff';
 function drawPicked(box) {                 // blue inside white, so it shows on any color
   const k = box[2] / vector.vw;
   view.setTransform(k, 0, 0, box[3] / vector.vh, box[0], box[1]); view.lineJoin = 'round';
   const trace = (path, ...pens) => { for (const [width, color] of pens) { view.lineWidth = width * dpr / k; view.strokeStyle = color; view.stroke(path); } };
-  if (!outlines) { outlines = new Path2D(); for (const s of edit.picked) outlines.addPath(pathOf(s)); }
-  if (hovered && !marquee && !edit.picked.has(hovered)) trace(pathOf(hovered), [3, '#fffc'], [1.25, PICK]);
-  if (edit.picked.size) { view.fillStyle = '#1677ff2e'; view.fill(outlines); trace(outlines, [4.5, '#fff'], [2.25, PICK]); }
+  outlines ??= pathOfAll(edit.picked);
+  if (edit.picked.size) {
+    view.fillStyle = tint || '#1677ff2e'; view.fill(outlines);
+    tint ? trace(outlines, [1.5, tint]) : trace(outlines, [4.5, '#fff'], [2.25, PICK]);
+  }
+  if (offered && !marquee) { view.fillStyle = '#1677ff24'; view.fill(offered.path); trace(offered.path, [3.5, '#fffd'], [1.5, PICK]); }
   view.setTransform(dpr, 0, 0, dpr, 0, 0);
   if (marquee) {
     const [a, b] = marquee, rect = [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(a.x - b.x), Math.abs(a.y - b.y)];
     view.fillStyle = '#1677ff1f'; view.fillRect(...rect); view.lineWidth = 1; view.strokeStyle = PICK; view.strokeRect(...rect);
   }
+  placeBar();
 }
 
 /* one change: a new state, a new SVG, one step to undo */
 function setState(state, picked, repaint = true) {
-  edit.state = state; edit.picked = new Set(picked); outlines = hovered = null;
+  edit.state = state; edit.picked = new Set(picked); outlines = hovered = lately = offered = tint = null;
   if (state === edit.doc.first) vector = edit.base;
   else {
-    const {base} = edit, svg = writeSvg(edit.doc, state), old = vector;
-    vector = {...(repaint ? readSvg(svg) : old), svg, limited: base.limited, opaque: base.opaque && !state.cut};
+    const {base} = edit, svg = writeSvg(edit.doc, state), old = vector, {shapes} = shown(state);
+    vector = {...(repaint ? readSvg(svg) : old), svg, limited: base.limited, opaque: base.opaque && !state.cut && shapes.length === state.shapes.length};
     if (repaint) vector.bitmap = makeBitmap();
-    vector.facts = {...base.facts, fShapes: state.shapes.length.toLocaleString(), fBytes: bytesText(new Blob([svg]).size)};
+    vector.facts = {...base.facts, fShapes: shapes.length.toLocaleString(), fBytes: bytesText(new Blob([svg]).size)};
   }
   showResult(vector); showEdit();
 }
-const moment = () => ({state: edit.state, picked: edit.picked});
-function record(from = moment()) { edit.past.push(from); if (edit.past.length > 100) edit.past.shift(); edit.future = []; }
-function change({state, picked}, repaint) { record(); setState(state, picked, repaint); }
-function travel(from, to) { commitInk(); const next = edit[from].pop(); if (!next) return; edit[to].push(moment()); seed = null; setState(next.state, next.picked); }
+const moment = what => ({state: edit.state, picked: edit.picked, entered: edit.entered, what});
+function record(what) { edit.past.push(moment(what)); if (edit.past.length > 300) edit.past.shift(); edit.future = []; }
+function change(what, {state, picked}, {repaint = true, entered = null} = {}) { record(what); running = ''; edit.entered = entered; setState(state, picked, repaint); }
+function travel(from, to, word) {          // the selection is part of every step
+  const next = edit[from].pop(); if (!next) return;
+  edit[to].push(moment(next.what)); seed = null; running = ''; closeInks(); edit.entered = next.entered;
+  if (next.state === edit.state) { edit.picked = next.picked; outlines = null; showEdit(); redraw(); } else setState(next.state, next.picked);
+  tell(`${word}: ${next.what}`);
+}
+const chosenShapes = () => [...edit.picked];
 const act = {
-  undo: () => travel('past', 'future'), redo: () => travel('future', 'past'),
-  group: () => { commitInk(); if (edit.picked.size) change(group(edit.doc, edit.state, [...edit.picked], reach(), seed)); },
-  ungroup: () => { commitInk(); if ([...edit.picked].some(s => s.group !== null)) change(ungroup(edit.state, [...edit.picked])); },
-  remove: () => { commitInk(); if (edit.picked.size) change(remove(edit.state, [...edit.picked])); },
-  all: () => select(edit.state.shapes), none: () => select([]),
-  invert: () => select(edit.state.shapes.filter(s => !edit.picked.has(s))),
-  tool: name => { tool = name; seed = null; hover(null); stage.classList.toggle('hand', handed()); for (const b of $('tools').querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === tool); },
+  undo: () => travel('past', 'future', 'Undone'), redo: () => travel('future', 'past', 'Redone'),
+  group: () => {
+    const list = chosenShapes(); if (!canGroup(edit.state, list)) return;
+    const made = group(edit.doc, edit.state, list), n = made.picked.length, nested = edit.state.groups.length && made.state.groups.some(g => g.parent === made.id);
+    const inside = edit.entered !== null && chainOf(made.state, made.id).includes(edit.entered) && made.id !== edit.entered ? edit.entered : null;
+    closeInks(); change('group', made, {entered: inside});
+    tell(n < list.length ? `Grouped. ${plural(list.length, 'shape')} merged into ${n}${n > 1 ? ', one per color' : ''}.` : nested ? 'Grouped, with the groups inside it kept.' : n > 1 ? `Grouped. ${plural(n, 'different color')}, so nothing to merge.` : 'Grouped.');
+  },
+  ungroup: () => { const list = chosenShapes(); if (!list.some(s => s.group !== null)) return; const made = ungroup(edit.doc, edit.state, list); closeInks(); change('ungroup', made); tell(`Ungrouped into ${plural(made.picked.length, 'shape')}.`); },
+  remove: () => { const n = edit.picked.size; if (!n) return; closeInks(); change('remove', remove(edit.state, chosenShapes())); tell(`Removed ${plural(n, 'shape')}.`); },
+  all: () => select(shown(edit.state).shapes), none: () => select([]),
+  invert: () => select(shown(edit.state).shapes.filter(s => !edit.picked.has(s))),
+  tool: name => {
+    tool = name; seed = null; hover(null); stage.classList.toggle('hand', handed()); $('match').hidden = tool !== 'color' || vector.limited;
+    for (const b of $('tools').querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === tool);
+    showGuide();
+  },
 };
 
-/* color: a drag in the picker is one step */
-function commitInk() { if (!inkStart) return; if (inkFrame) { cancelAnimationFrame(inkFrame); inkFrame = 0; paintInk(); } if (edit.state !== inkStart.state) record(inkStart); inkStart = null; showEdit(); }
-let inkNext = '';
-function paintInk() { const {state, picked} = recolor(edit.doc, inkStart.state, [...inkStart.picked], inkNext); setState(state, picked); }
-function inkTo(hex) { inkStart ??= moment(); inkNext = hex; inkFrame ||= requestAnimationFrame(() => { inkFrame = 0; if (inkStart) paintInk(); }); }
-function inkOnce(hex) { commitInk(); if (edit.picked.size) change(recolor(edit.doc, edit.state, [...edit.picked], hex)); }
-$('ink').addEventListener('input', () => inkTo($('ink').value));
-for (const type of ['change', 'blur']) $('ink').addEventListener(type, commitInk);
-$('inkHex').addEventListener('focus', () => $('inkHex').select());
-$('inkHex').addEventListener('input', () => $('inkHex').removeAttribute('aria-invalid'));
-$('inkHex').addEventListener('change', () => { const hex = readHex($('inkHex').value); hex ? inkOnce(hex) : $('inkHex').setAttribute('aria-invalid', 'true'); });
-$('inkHex').addEventListener('keydown', e => { if (e.key === 'Enter') $('inkHex').blur(); });
-$('inks').onclick = e => { const {hex} = e.target.dataset; if (hex) inkOnce(hex); };
+/* ------------------------- dark means talking, light means touching: hints, notices and tips */
+let telling = 0;
+function tell(text) {                      // what just happened, for a moment
+  clearTimeout(telling); $('hint').textContent = text; $('hint').hidden = false;
+  telling = setTimeout(() => { telling = 0; showGuide(); }, 1600 + text.length * 35);
+}
+function showGuide() {                     // otherwise: what a click would do
+  if (!editing || telling) return;
+  const n = offered?.list.length, at = offered?.why === 'point' && tool === 'shape' && hovered ? unitOf(edit.state, hovered, edit.entered) : null, name = at !== null && edit.state.groups.find(g => g.id === at)?.name;
+  $('hint').hidden = !!edit.picked.size;
+  $('hint').textContent = tool === 'hand' ? 'Drag to move the picture'
+    : name ? name
+    : n && tool === 'color' ? `${plural(n, 'shape')} in this color`
+    : tool === 'color' ? (touchDevice ? 'Tap a color to select every shape that has it' : 'Point at a color to see every shape that has it')
+    : touchDevice ? 'Tap shapes to select them' : 'Click a shape, or drag a box around several';
+}
 
-/* the panel */
+let tipTimer = 0, tipAt = null, tipSeen = 0;
+function hideTip() { clearTimeout(tipTimer); if (!$('tip').hidden) tipSeen = performance.now(); $('tip').hidden = true; tipAt = null; }
+function showTip(el) {                     // data-tip="Name|key|what it does"
+  const [name, key, more] = el.dataset.tip.split('|'), r = el.getBoundingClientRect(), s = stage.getBoundingClientRect(), tip = $('tip'), [b, k] = tip.querySelectorAll('b, kbd');
+  b.textContent = name; k.textContent = key || ''; k.hidden = !key; tip.lastElementChild.textContent = more || ''; tip.lastElementChild.hidden = !more; tip.hidden = false;
+  const w = tip.offsetWidth, h = tip.offsetHeight, below = r.bottom - s.top + 8, list = el.closest('#layers.float')?.getBoundingClientRect();
+  if (list) { tip.style.transform = `translate(${Math.round(list.left - s.left - w - 8)}px,${Math.round(r.top - s.top + r.height / 2 - h / 2)}px)`; return; }   // beside the list, not over its next row
+  tip.style.transform = `translate(${Math.round(clamp(r.left - s.left + r.width / 2 - w / 2, 8, Math.max(8, stageW - w - 8)))}px,${Math.round(below + h < stageH - 8 ? below : r.top - s.top - h - 8)}px)`;
+}
+stage.addEventListener('pointerover', e => {
+  if (e.pointerType !== 'mouse') return;
+  const el = e.target.closest('[data-tip]'); if (el === tipAt) return;
+  hideTip(); if (!el || e.buttons) return;
+  tipAt = el; tipTimer = setTimeout(showTip, performance.now() - tipSeen < 400 ? 0 : 350, el);       // moving along a row, the next one shows at once
+});
+stage.addEventListener('pointerleave', hideTip); stage.addEventListener('pointerdown', hideTip, true); stage.addEventListener('focusout', hideTip);
+stage.addEventListener('focusin', e => { const el = e.target.closest('[data-tip]'); if (el?.matches(':focus-visible')) showTip(el); });
+const enable = (id, on) => $(id).setAttribute('aria-disabled', !on);      // still hoverable, so its tip can say why
+
+/* -------------------------------------------------- the bar beside the selection */
 const colorsIn = list => { const area = new Map(); for (const s of list) { const c = colorOf(edit.doc, s); area.set(c, (area.get(c) || 0) + s.area); } return [...area].sort((p, q) => q[1] - p[1]).map(([hex]) => hex); };
-const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
+const stripes = colors => colors.length === 1 ? colors[0] : `linear-gradient(90deg, ${colors.map((c, i) => `${c} ${i / colors.length * 100}% ${(i + 1) / colors.length * 100}%`).join(', ')})`;
+function showBar() {
+  const list = chosenShapes(); $('selection').hidden = !list.length; stage.classList.toggle('chosen', !!list.length); pickedBox = null; if (!list.length) return;
+  const colors = colorsIn(list), can = canGroup(edit.state, list);
+  pickedBox = list.reduce((b, s) => [Math.min(b[0], s.box[0]), Math.min(b[1], s.box[1]), Math.max(b[2], s.box[2]), Math.max(b[3], s.box[3])], [Infinity, Infinity, -Infinity, -Infinity]);
+  $('inkNow').style.background = stripes(colors.slice(0, 4));
+  if (document.activeElement !== $('inkHex')) { $('inkHex').value = colors.length > 1 ? '' : colors[0]; $('inkHex').placeholder = 'Mixed'; $('inkHex').removeAttribute('aria-invalid'); }
+  $('picked').textContent = plural(list.length, 'shape');
+  enable('doGroup', can); enable('doUngroup', list.some(s => s.group !== null));
+  $('doGroup').dataset.tip = `Group|${CMD}G|${can ? 'Keeps the look. Pieces of the same color merge into one shape.' : 'This is already one group.'}`;
+  $('doUngroup').dataset.tip = `Ungroup|${SHIFT}${CMD}G|${list.some(s => s.group !== null) ? 'Takes the group apart, merged pieces too.' : 'Nothing here is in a group.'}`;
+}
+function placeBar() {                      // under the selection, above it if there is no room, always in view
+  if (!pickedBox || picking) return;
+  const el = $('selection'), w = el.offsetWidth, h = el.offsetHeight, kx = picture.w / vector.vw * cam.s, ky = picture.h / vector.vh * cam.s, roof = $('tools').offsetTop + $('tools').offsetHeight + 8;
+  const left = clamp(cam.x + (pickedBox[0] + pickedBox[2]) / 2 * kx - w / 2, 12, Math.max(12, stageW - w - 12)), low = cam.y + pickedBox[3] * ky + 14, high = cam.y + pickedBox[1] * ky - h - 14;
+  const floor = stageH - h - 68, wide = (pickedBox[3] - pickedBox[1]) * ky > stageH / 2;
+  const top = stage.classList.contains('tight') ? stageH - h - 12 : low <= floor ? Math.max(low, roof) : high >= roof && !wide ? Math.min(high, floor) : floor;
+  el.style.transform = `translate(${Math.round(left)}px,${Math.round(top)}px)`; el.style.visibility = marquee ? 'hidden' : '';
+  const pop = $('inks'); if (pop.hidden) return;
+  const pw = pop.offsetWidth, ph = pop.offsetHeight, under = top + h + 8, over = top - ph - 8;
+  pop.style.transform = `translate(${Math.round(clamp(left, 12, Math.max(12, stageW - pw - 12)))}px,${Math.round(under + ph <= stageH - 8 ? under : over >= 8 ? over : Math.max(8, stageH - ph - 8))}px)`;
+}
+
+/* ------------------------------------------------------------------ colors */
+const inkList = () => [...new Set([...(vector.limited ? palette.map(c => c.hex) : picture.palettes.at(-1) || []), ...edit.added])];
+function inkOnce(hex) {
+  tint = null; if (!edit.picked.size) return;
+  if (!inkList().includes(hex)) edit.added.push(hex);
+  const open = !$('inks').hidden, n = edit.picked.size, made = recolor(edit.doc, edit.state, chosenShapes(), hex); change('color', made, {entered: edit.entered}); if (open) showInks();
+  if (made.picked.length < n) tell(`Colored, and ${plural(n, 'shape')} merged into ${made.picked.length}.`);
+}
+function showInks() {
+  const list = inkList(), now = colorsIn(edit.picked), pale = hex => toLab(fromHex(hex))[0] > 62;
+  $('inkSet').innerHTML = list.map((hex, i) => `<button type="button" data-hex="${hex}" style="--c:${hex};color:${pale(hex) ? '#000' : '#fff'}" aria-label="Color ${i + 1}, ${hex}" data-tip="${hex}${i < 9 ? `|${i + 1}` : ''}"${now.length === 1 && now[0] === hex ? ' aria-pressed="true"' : ''}>${i + 1}</button>`).join('')
+    + `<button type="button" id="inkNone" aria-label="No color" data-tip="No color|${mac ? '⌫' : 'Delete'}|Cuts the selection out."></button><button type="button" id="inkAdd" aria-expanded="${!$('mixer').hidden}" aria-label="New color" data-tip="New color"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>`;
+  redraw();
+}
+function openInks() { $('inks').hidden = false; $('mixer').hidden = true; $('inkNow').parentElement.setAttribute('aria-expanded', 'true'); showInks(); }
+function closeInks() { $('inks').hidden = true; $('inkNow').parentElement.setAttribute('aria-expanded', 'false'); setTint(null); }
+$('inkOpen').onclick = () => { $('inks').hidden ? openInks() : closeInks(); };
+$('inkSet').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.id === 'inkNone') act.remove();
+  else if (b.id === 'inkAdd') { $('mixer').hidden = !$('mixer').hidden; if (!$('mixer').hidden) setMixer(colorsIn(edit.picked)[0]); showInks(); $('inkAdd').focus({preventScroll: true}); }
+  else { inkOnce(b.dataset.hex); closeInks(); $('inkOpen').focus({preventScroll: true}); }
+});
+$('inkSet').addEventListener('pointerover', e => { if (e.pointerType === 'mouse') setTint(e.target.closest('[data-hex]')?.dataset.hex || null); });
+$('inkSet').addEventListener('pointerleave', () => setTint(null));
+
+let hsv = [0, 0, 0];                       // the mixer: a square for depth, a slider for hue
+function showMixer() {
+  const hex = toHex(fromHsv(hsv));
+  $('shade').style.setProperty('--hue', toHex(fromHsv([hsv[0], 1, 1]))); $('shade').style.setProperty('--c', hex);
+  $('shade').firstElementChild.style.cssText = `left:${hsv[1] * 100}%;top:${(1 - hsv[2]) * 100}%`; $('hue').value = hsv[0]; $('shade').setAttribute('aria-valuetext', hex);
+  return hex;
+}
+function setMixer(hex) { hsv = toHsv(fromHex(hex)); showMixer(); }
+function mixTo(hex) { setTint(hex); if (document.activeElement !== $('inkHex')) { $('inkHex').value = hex; $('inkHex').removeAttribute('aria-invalid'); } }
+const shadeAt = e => { const r = $('shade').getBoundingClientRect(); hsv[1] = clamp((e.clientX - r.left) / r.width, 0, 1); hsv[2] = 1 - clamp((e.clientY - r.top) / r.height, 0, 1); mixTo(showMixer()); };
+$('shade').addEventListener('pointerdown', e => { if (e.button) return; e.preventDefault(); $('shade').focus({preventScroll: true, focusVisible: false}); $('shade').setPointerCapture(e.pointerId); shadeAt(e); });
+$('shade').addEventListener('pointermove', e => { if ($('shade').hasPointerCapture(e.pointerId)) shadeAt(e); });
+$('shade').addEventListener('pointerup', () => { if (tint) inkOnce(tint); });
+$('shade').addEventListener('pointercancel', () => { setTint(null); showBar(); });
+$('shade').addEventListener('keydown', e => {
+  const d = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1]}[e.key]; if (!d) return;
+  e.preventDefault(); const k = e.shiftKey ? .1 : .02; hsv[1] = clamp(hsv[1] + d[0] * k, 0, 1); hsv[2] = clamp(hsv[2] + d[1] * k, 0, 1); mixTo(showMixer());
+});
+$('shade').addEventListener('keyup', e => { if (tint && e.key.startsWith('Arrow')) inkOnce(tint); });
+$('hue').addEventListener('input', () => { hsv[0] = +$('hue').value; if (!hsv[1]) hsv[1] = 1; if (!hsv[2]) hsv[2] = 1; mixTo(showMixer()); });
+$('hue').addEventListener('change', () => { if (tint) inkOnce(tint); });
+$('inkDrop').onclick = () => { tint = null; startPicking(); };
+
+$('inkHex').addEventListener('focus', () => $('inkHex').select());
+$('inkHex').addEventListener('input', () => { $('inkHex').removeAttribute('aria-invalid'); setTint(readHex($('inkHex').value)); });
+$('inkHex').addEventListener('change', () => { const hex = readHex($('inkHex').value); if (!hex) { $('inkHex').setAttribute('aria-invalid', 'true'); return; } inkOnce(hex); $('inkHex').value = hex; if (!$('mixer').hidden) setMixer(hex); });
+$('inkHex').addEventListener('keydown', e => { if (e.key === 'Enter') $('inkHex').blur(); if (e.key === 'Escape') { e.stopPropagation(); setTint(null); $('inkHex').value = colorsIn(edit.picked)[0]; stage.focus({preventScroll: true}); showBar(); } });
+
+/* ------------------------------------------------------------------ groups */
+const thumbs = new Map();                  // group id -> {members, canvas}
+function thumbOf(id, members) {
+  const old = thumbs.get(id); if (old && old.members.length === members.length && old.members.every((s, i) => s === members[i])) return old.canvas;
+  const canvas = makeCanvas(72, 72), ctx = canvas.getContext('2d'), b = members.reduce((b, s) => [Math.min(b[0], s.box[0]), Math.min(b[1], s.box[1]), Math.max(b[2], s.box[2]), Math.max(b[3], s.box[3])], [Infinity, Infinity, -Infinity, -Infinity]);
+  const k = 62 / Math.max(b[2] - b[0], b[3] - b[1], 1); ctx.setTransform(k, 0, 0, k, 36 - (b[0] + b[2]) / 2 * k, 36 - (b[1] + b[3]) / 2 * k);
+  for (const s of [...members].sort((p, q) => q.area - p.area)) { ctx.fillStyle = colorOf(edit.doc, s); ctx.fill(pathOf(s)); }
+  thumbs.set(id, {members, canvas}); return canvas;
+}
+const EYE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/><path class="off" d="M4 4l16 16"/></svg>';
+const CARET = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>', PARTS = 40;
+function showGroups() {                    // groups, the groups inside them, and the shapes inside those
+  const {state, picked} = edit, rows = [];
+  const mark = (li, list) => { if (list.length && list.every(s => picked.has(s))) li.setAttribute('aria-current', 'true'); };
+  const add = (id, depth) => { const li = document.createElement('li'); li.dataset.id = id; li.style.setProperty('--depth', depth); rows.push(li); return li; };
+  const walk = (parent, depth, within = false) => {
+    for (const g of state.groups.filter(g => g.parent === parent).reverse()) {
+      const all = members(state, g.id), own = all.filter(s => s.group === g.id), open = edit.open.has(g.id), li = add(g.id, depth);
+      mark(li, all); li.classList.toggle('within', within); li.classList.toggle('away', isAway(state, g.id));
+      li.innerHTML = `<button type="button" class="fold" aria-expanded="${open}">${CARET}</button><span class="shot"></span><input type="text" maxlength="60" autocomplete="off" spellcheck="false" readonly aria-label="Group name" data-tip="Double-click to rename"><small>${all.length.toLocaleString()}</small><button type="button" class="eye" aria-pressed="${!!g.hidden}" data-tip="${g.hidden ? 'Show||Hidden groups are left out when you save.' : 'Hide||Also leaves it out when you save.'}">${EYE}</button>`;
+      li.querySelector('.shot').append(thumbOf(g.id, all)); li.querySelector('input').value = g.name;
+      li.querySelector('.eye').ariaLabel = `${g.hidden ? 'Show' : 'Hide'} ${g.name}`; li.querySelector('.fold').ariaLabel = `Contents of ${g.name}`;
+      if (!open) continue;
+      const lit = li.hasAttribute('aria-current'); walk(g.id, depth + 1, lit);
+      const sorted = own.sort((p, q) => q.area - p.area);
+      for (const s of sorted.slice(0, PARTS)) {
+        const part = add(`part ${state.shapes.indexOf(s)}`, depth + 1), hex = colorOf(edit.doc, s); mark(part, [s]); part.classList.toggle('within', lit); part.classList.toggle('away', isAway(state, g.id));
+        part.innerHTML = `<button type="button" class="part"><i style="background:${hex}"></i><span>${/^#/.test(s.paint) ? hex : 'Gradient'}</span>${s.parts ? `<small>${s.parts.length.toLocaleString()} merged</small>` : ''}</button>`;
+      }
+      if (sorted.length > PARTS) add('more', depth + 1).innerHTML = `<small>and ${(sorted.length - PARTS).toLocaleString()} more</small>`;
+    }
+  };
+  walk(null, 0);
+  const loose = state.shapes.filter(s => s.group === null);
+  if (loose.length) { const li = add('loose', 0); mark(li, loose); li.innerHTML = `<button type="button" class="part"><b>Not grouped</b><small>${loose.length.toLocaleString()}</small></button>`; }
+  const top = $('groups').scrollTop; $('groups').replaceChildren(...rows); $('groups').scrollTop = top;
+}
+function rowOf(e) {                        // {key, members, group, entered}
+  const key = e.target.closest('li')?.dataset.id; if (!key || key === 'more') return null;
+  const {state} = edit;
+  if (key === 'loose') return {key, members: state.shapes.filter(s => s.group === null), entered: null};
+  if (key.startsWith('part')) { const s = state.shapes[+key.slice(5)]; return {key, members: [s], entered: s.group}; }
+  const group = state.groups.find(g => g.id === +key); return {key, members: members(state, group.id), group, entered: group.parent};
+}
+const rowAt = (key, part) => $('groups').querySelector(`[data-id="${key}"] ${part}`);
+$('groups').addEventListener('click', e => {
+  const r = rowOf(e); if (!r) return;
+  if (e.target.closest('.fold')) { edit.open.has(r.group.id) ? edit.open.delete(r.group.id) : edit.open.add(r.group.id); showGroups(); rowAt(r.key, '.fold').focus({preventScroll: true}); return; }
+  if (e.target.closest('.eye')) {
+    const hidden = !r.group.hidden, gone = new Set(r.members); seed = null;
+    change(hidden ? 'hide' : 'show', {state: setHidden(edit.state, r.group.id, hidden), picked: chosenShapes().filter(s => !gone.has(s))});
+    tell(hidden ? `${r.group.name} is hidden, and left out when you save.` : `${r.group.name} is back.`); rowAt(r.key, '.eye').focus({preventScroll: true}); return;
+  }
+  const name = e.target.closest('input'); if (name && !name.readOnly) return;
+  if (name && e.target.closest('li').ariaCurrent === 'true') { editName(name); return; }                  // a second click on the name edits it
+  if (r.members.every(s => !isAway(edit.state, s.group))) { seed = null; offer(null); select(r.members, {entered: r.entered}); }
+});
+function editName(input) { input.readOnly = false; input.focus(); input.select(); hideTip(); }
+$('groups').addEventListener('change', e => { const r = rowOf(e), name = e.target.value.trim(); if (r?.group && name && name !== r.group.name) change('rename', {state: rename(edit.state, r.group.id, name), picked: edit.picked}, {repaint: false, entered: edit.entered}); });
+$('groups').addEventListener('focusout', e => { if (e.target.matches('input') && !e.target.readOnly) { e.target.readOnly = true; const r = rowOf(e); if (r?.group) e.target.value = r.group.name; } });
+$('groups').addEventListener('keydown', e => {
+  if (!e.target.matches('input')) return;
+  if (e.target.readOnly) { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); editName(e.target); } }
+  else if (e.key === 'Enter') e.target.blur();
+  else if (e.key === 'Escape') { e.stopPropagation(); e.target.value = rowOf(e).group.name; e.target.blur(); }
+});
+let rowOver = null;
+$('groups').addEventListener('pointerover', e => { if (e.pointerType !== 'mouse') return; const r = rowOf(e), key = r?.key ?? null; if (key === rowOver) return; rowOver = key; offer(r && r.members.every(s => !isAway(edit.state, s.group)) ? r.members : null, 'row'); });
+$('layers').addEventListener('pointerleave', () => { rowOver = null; if (editing) offer(null); });
+
 function showEdit() {
   if (!edit) return;
-  const {state, picked} = edit, list = [...picked], colors = colorsIn(list), grouped = new Set(list.map(s => s.group)), only = grouped.size === 1 && list[0].group !== null;
-  $('editUndo').disabled = !edit.past.length && !inkStart; $('editRedo').disabled = !edit.future.length;
-  $('picked').textContent = list.length ? `${plural(list.length, 'shape')} selected` : 'Nothing selected';
-  $('pickedNote').textContent = !list.length ? (touchDevice ? 'Tap shapes to add or remove them.' : 'Click a shape, or drag a box around several. Shift adds to the selection.')
-    : only && list.length > 1 ? `This group has ${plural(colors.length, 'color')}, so it stays ${plural(list.length, 'shape')}. Give it one color to make it a single shape.` : '';
-  $('pickedNote').hidden = !$('pickedNote').textContent; $('pickedTools').hidden = !list.length; $('reachField').hidden = vector.limited;
-  if (list.length) {
-    $('inks').hidden = colors.length < 2 || colors.length > 24;
-    const inks = $('inks').hidden ? '' : colors.map(hex => `<button type="button" data-hex="${hex}" style="--c:${hex}" aria-label="Make it all ${hex}" title="Make it all ${hex}"></button>`).join('');
-    if ($('inks').innerHTML !== inks) $('inks').innerHTML = inks;
-    $('inkWell').style.setProperty('--c', colors[0]); if (!inkStart) $('ink').value = colors[0];
-    if (document.activeElement !== $('inkHex')) { $('inkHex').value = colors.length > 1 ? '' : colors[0]; $('inkHex').placeholder = plural(colors.length, 'color'); $('inkHex').removeAttribute('aria-invalid'); }
-    $('doGroup').hidden = only && withGroups(state, list).length === list.length; $('doUngroup').hidden = !list.some(s => s.group !== null);
-  }
-  $('noGroups').hidden = !!state.groups.length; $('groups').hidden = !state.groups.length;
-  const typing = $('groups').contains(document.activeElement) && document.activeElement.closest('li')?.dataset.id;
-  $('groups').replaceChildren(...state.groups.map(({id, name}) => {
-    const li = document.createElement('li'), members = state.shapes.filter(s => s.group === id); li.dataset.id = id;
-    if (members.every(s => picked.has(s))) li.setAttribute('aria-current', 'true');
-    li.innerHTML = `<span class="strip" title="${plural(members.length, 'shape')}">${colorsIn(members).slice(0, 5).map(hex => `<i style="background:${hex}"></i>`).join('')}</span><input type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-label="Group name"><button type="button" title="Ungroup"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 15v5h-5M4 4l6 6M20 20l-6-6"/></svg></button>`;
-    li.querySelector('input').value = name; li.querySelector('button').ariaLabel = `Ungroup ${name}`;
-    return li;
-  }));
-  if (typing) $('groups').querySelector(`[data-id="${typing}"] input`)?.focus({preventScroll: true});
+  enable('editUndo', edit.past.length); enable('editRedo', edit.future.length);
+  showBar(); showGroups(); showGuide();
+  const {facts: a} = edit.base, {facts: b} = vector;
+  $('tally').textContent = edited() ? `${a.fShapes} shapes became ${b.fShapes}. ${a.fBytes} became ${b.fBytes}.` : '';
+  $('tally').hidden = !edited() || a.fShapes === b.fShapes;
 }
-const groupOf = e => { const li = e.target.closest('li'); return li && edit.state.groups.find(g => g.id === +li.dataset.id); };
-const selectGroup = g => { seed = null; select(edit.state.shapes.filter(s => s.group === g.id)); };
-$('groups').addEventListener('click', e => {
-  const g = groupOf(e); if (!g) return;
-  selectGroup(g); if (e.target.closest('button')) act.ungroup();
-});
-$('groups').addEventListener('change', e => { const g = groupOf(e), name = e.target.value.trim(); if (name && name !== g.name) change({state: rename(edit.state, g.id, name), picked: edit.picked}, false); else e.target.value = g.name; });
-$('groups').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input')) e.target.blur(); });
 
-function showReach() { const v = settings.reach; $('reachText').textContent = v ? `Within ${v}` : 'Exact'; $('reach').setAttribute('aria-valuetext', $('reachText').textContent); $('reach').style.setProperty('--p', `${v * 2.5}%`); }
+/* color match: how loosely the same-color tool matches */
+function showReach() { const v = settings.reach; $('reach').setAttribute('aria-valuetext', v ? `Within ${v}` : 'Exact'); $('reach').style.setProperty('--p', `${v * 2.5}%`); }
 $('reach').value = settings.reach; showReach();
-$('reach').addEventListener('input', () => { settings.reach = +$('reach').value; showReach(); if (seed && tool === 'color') select(sameColor(edit.doc, edit.state, seed, reach())); });
-$('reach').addEventListener('change', remember);
+$('reach').addEventListener('input', () => {
+  settings.reach = +$('reach').value; showReach();
+  if (seed) select(reachedFrom(seed), {run: 'reach'});
+  else if (lately) offer(reachedFrom(lately), 'slide');       // nothing selected: show it on the shape last pointed at
+});
+$('reach').addEventListener('change', () => { running = ''; remember(); });
 
 /* opening and closing */
 function layoutEdit() {
   const locked = !editing && edited();
   stage.classList.toggle('editing', editing); stage.classList.toggle('hand', editing && handed());
-  $('tools').hidden = $('editing').hidden = !editing; $('edit').hidden = $('choose').hidden = editing; $('choose').nextElementSibling.hidden = editing;
+  for (const id of ['tools', 'layers', 'editing']) $(id).hidden = !editing;
+  if (!editing) for (const id of ['selection', 'inks', 'hint', 'tip']) $(id).hidden = true;
+  $('edit').hidden = $('choose').hidden = editing; $('choose').nextElementSibling.hidden = editing;
   $('locked').hidden = !locked; for (const s of document.querySelectorAll('.tracing')) s.hidden = editing || locked;
+}
+function homeLayers() {                    // over the picture where there is room, otherwise in the panel
+  const wide = stageW >= 660, home = wide ? stage : $('editing'); stage.classList.toggle('tight', !wide);
+  if ($('layers').parentElement !== home) { wide ? stage.insertBefore($('layers'), $('tip')) : home.insertBefore($('layers'), $('keys')); $('layers').classList.toggle('float', wide); }
 }
 function openEdit() {
   if ($('edit').disabled) return;
   stopPicking(); say();
-  edit ??= (doc => ({doc, state: doc.first, picked: new Set(), past: [], future: [], base: vector, saved: null}))(readDoc(vector.svg));
-  editing = true; layoutEdit(); showEdit(); redraw(); stage.focus({preventScroll: true, focusVisible: false});
+  edit ??= (doc => ({doc, state: doc.first, picked: new Set(), entered: null, past: [], future: [], base: vector, saved: null, added: [], open: new Set()}))(readDoc(vector.svg));
+  editing = true; layoutEdit(); homeLayers(); act.tool(tool); showEdit(); redraw(); stage.focus({preventScroll: true, focusVisible: false});
 }
+function forgetPointing() { clearTimeout(telling); telling = 0; hideTip(); running = ''; stage.classList.remove('chosen'); spaceHeld = false; marquee = hovered = lately = offered = seed = outlines = pickedBox = tint = null; }
 function closeEdit() {
-  commitInk(); editing = false; spaceHeld = false; marquee = hovered = seed = null; edit.picked = new Set(); outlines = null;
+  stopPicking(); editing = false; forgetPointing(); edit.picked = new Set(); edit.entered = null;
   if (!edited()) edit = null;
   layoutEdit(); refreshActions(); redraw(); $('edit').focus({preventScroll: true});
 }
-function dropEdits() { inkStart = null; cancelAnimationFrame(inkFrame); inkFrame = 0; edit = null; editing = false; marquee = hovered = seed = outlines = null; layoutEdit(); }
+function dropEdits() { edit = null; editing = false; forgetPointing(); thumbs.clear(); layoutEdit(); }
 $('edit').onclick = openEdit; $('editDone').onclick = closeEdit;
 $('discard').onclick = async () => { if (await mayLose('Discard your edits?', 'Discard') !== 'go') return; const {base} = edit; dropEdits(); showResult(base); $('edit').focus({preventScroll: true}); };
 $('tools').addEventListener('click', e => { const name = e.target.closest('[data-tool]')?.dataset.tool; if (name) act.tool(name); });
@@ -778,25 +972,30 @@ function mayLose(question, go) {           // resolves to '' or 'go'
 addEventListener('beforeunload', e => { if (unsaved()) e.preventDefault(); });
 
 /* shortcuts */
-const CMD = mac ? '⌘' : 'Ctrl+', SHIFT = mac ? '⇧' : 'Shift+';
-$('keys').lastElementChild.innerHTML = [['Select shapes', 'V'], ['Select the same color', 'W'], ['Move the view', 'H or Space'], ['Add or take out', 'Shift-click'], ['Take out', mac ? 'Option-click' : 'Alt-click'], ['One shape in a group', 'Double-click'],
-  ['Select all', `${CMD}A`], ['Invert selection', `${SHIFT}${CMD}I`], ['Select nothing', 'Esc'], ['Group', `${CMD}G`], ['Ungroup', `${SHIFT}${CMD}G`], ['Remove', 'Delete'], ['Undo', `${CMD}Z`], ['Redo', `${SHIFT}${CMD}Z`]]
+$('keys').lastElementChild.innerHTML = [['Select shapes', 'V'], ['Select a color', 'W'], ['Move', 'H or Space'], ['Add or take out', 'Shift-click'], ['Take out', mac ? 'Option-click' : 'Alt-click'], ['Go into a group', 'Double-click'],
+  ['Select all', `${CMD}A`], ['Invert selection', `${SHIFT}${CMD}I`], ['Select nothing', 'Esc'], ['Group', `${CMD}G`], ['Ungroup', `${SHIFT}${CMD}G`], ['Colors', 'C, then 1 to 9'], ['Copy a color', 'I'], ['Remove', 'Delete'], ['Undo', `${CMD}Z`], ['Redo', `${SHIFT}${CMD}Z`]]
   .map(([what, key]) => `<dt>${what}</dt><dd>${key}</dd>`).join('');
-$('editUndo').title += ` (${CMD}Z)`; $('editRedo').title += ` (${SHIFT}${CMD}Z)`; $('doGroup').title = `${CMD}G`; $('doUngroup').title = `${SHIFT}${CMD}G`; $('doRemove').title = 'Delete';
+for (const el of stage.querySelectorAll('[data-tip]')) el.dataset.tip = el.dataset.tip.replace('⇧', SHIFT).replace('⌘', CMD).replace('⌫', mac ? '⌫' : 'Delete');
 addEventListener('keydown', e => {
-  if (!editing || $('leave').open || e.target.closest?.('input[type=text], input[type=number]')) return;
-  const key = e.key.toLowerCase(), cmd = e.metaKey || e.ctrlKey;
+  if (!editing || $('leave').open || e.target.closest?.('input[type=text]:not([readonly]), input[type=number]')) return;
+  const key = e.key.toLowerCase(), cmd = e.metaKey || e.ctrlKey, open = !$('inks').hidden;
   let run = null;
   if (cmd && !e.altKey) run = e.shiftKey ? {z: act.redo, g: act.ungroup, a: act.none, i: act.invert}[key] : {z: act.undo, y: act.redo, g: act.group, a: act.all}[key];
   else if (!cmd && !e.altKey) {
-    run = {v: () => act.tool('shape'), w: () => act.tool('color'), h: () => act.tool('hand'), escape: act.none, delete: act.remove, backspace: act.remove}[key];
-    if (key === ' ' && !e.target.closest?.('button, input, summary, label')) run = () => { spaceHeld = true; hover(null); stage.classList.add('hand'); };
+    run = {v: () => act.tool('shape'), w: () => act.tool('color'), h: () => act.tool('hand'), delete: act.remove, backspace: act.remove, c: edit.picked.size && (open ? closeInks : openInks), i: edit.picked.size && !picking && startPicking,
+      escape: picking ? () => { stopPicking(); setTint(null); } : open ? () => { closeInks(); $('inkOpen').focus({preventScroll: true}); } : act.none}[key];
+    if (open && /^[1-9]$/.test(key)) { const hex = inkList()[key - 1]; if (hex) run = () => { inkOnce(hex); closeInks(); }; }
+    if (key === ' ' && !e.target.closest?.('button, input, summary, label, [role=slider]')) run = () => { spaceHeld = true; hover(null); stage.classList.add('hand'); };
   }
-  if (run) { e.preventDefault(); if (!e.repeat || key === 'z' || key === 'y') run(); }
+  if (run) { e.preventDefault(); e.stopPropagation(); if (!e.repeat || key === 'z' || key === 'y') run(); }
 }, true);
 const letSpaceGo = () => { if (spaceHeld) { spaceHeld = false; stage.classList.toggle('hand', editing && handed()); } };
 addEventListener('keyup', e => { if (e.key === ' ') letSpaceGo(); });
 addEventListener('blur', letSpaceGo);
+// while a key for adding is held, the bar steps aside so the shapes under it can be clicked
+const stepAside = on => stage.classList.toggle('adding', on && editing && document.activeElement !== $('inkHex'));
+for (const type of ['keydown', 'keyup']) addEventListener(type, e => stepAside(e.shiftKey || e.metaKey || e.ctrlKey), true);
+addEventListener('blur', () => stepAside(false));
 
 /* =============================================================== controls */
 segmented('mode', MODE, () => { stopPicking(); showPalette(); convert(); refreshActions(); });

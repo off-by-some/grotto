@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fromHex, missingColor, readHex, sampleColors, suggestPalettes, toHex, toLab, toRgb } from '../src/palette.js';
+import { fromHex, fromHsv, missingColor, readHex, sampleColors, suggestPalettes, toHex, toHsv, toLab, toRgb } from '../src/palette.js';
 
 // Four flat stripes, 20 pixels each.
 const stripes = ['#1b4d89', '#ed553b', '#f2b134', '#ffffff'];
@@ -37,4 +37,8 @@ test('empty and single-color pictures do not break suggestions', () => {
   assert.equal(missingColor(clear, ['#000000']), '#808080');
   const flat = sampleColors({ data: new Uint8ClampedArray(400).fill(255), width: 10, height: 10 });
   assert.deepEqual(suggestPalettes(flat), []);
+});
+
+test('colors survive the trip through the color mixer', () => {
+  for (const hex of [...stripes, '#000000', '#00ff00', '#ff00fe', '#123456']) assert.equal(toHex(fromHsv(toHsv(fromHex(hex)))), hex);
 });
