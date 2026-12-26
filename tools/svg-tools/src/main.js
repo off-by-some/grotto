@@ -1,4 +1,5 @@
 import ENGINE_WASM from './engine.cpp'; // compiled to WebAssembly by build.mjs
+import { colorOf, group, inside, readDoc, recolor, remove, rename, sameColor, ungroup, withGroups, writeSvg } from './edit.js';
 import { MAX_COLORS, MIN_COLORS, fromHex, missingColor, readHex, sampleColors, suggestPalettes, toHex } from './palette.js';
 
 /* ================================================================ helpers */
@@ -27,7 +28,7 @@ const MODE = {
   custom: {label: '<span class="chip few"></span>Custom', note: 'Only the colors you choose, each one flat.'},
 };
 const STORE = 'p2v';
-const settings = {detail: 0, qual: 'balanced', fmt: 'svg', preset: '1', mode: 'unlimited', count: 6};
+const settings = {detail: 0, qual: 'balanced', fmt: 'svg', preset: '1', mode: 'unlimited', count: 6, reach: 8};
 try {
   const saved = JSON.parse(localStorage.getItem(STORE)) || {};
   if (Number.isFinite(saved.detail)) settings.detail = clamp(Math.round(saved.detail), -10, 10);
@@ -35,6 +36,7 @@ try {
   if (saved.fmt in FORMAT) settings.fmt = saved.fmt;
   if (saved.mode in MODE) settings.mode = saved.mode;
   if (Number.isFinite(saved.count)) settings.count = saved.count;
+  if (Number.isFinite(saved.reach)) settings.reach = clamp(Math.round(saved.reach), 0, 40);
   if (saved.preset in PRESET && saved.preset !== 'own') settings.preset = saved.preset;
 } catch { /* private mode: defaults are fine */ }
 function remember() { try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch { /* same */ } }
@@ -232,7 +234,7 @@ function draw() {
   const box = pictureBox(), ready = !!vector?.bitmap && !picking;
   const left = Math.max(0, cam.x), right = Math.min(stageW, cam.x + picture.w * cam.s);
   const top = Math.max(0, cam.y), bottom = Math.min(stageH, cam.y + picture.h * cam.s);
-  barAt = ready ? clamp(split * stageW, left, right) : right;
+  barAt = !ready ? right : editing ? left : clamp(split * stageW, left, right);
   const side = (a, b, opaque, paint) => {
     if (b <= a) return;
     view.save(); view.beginPath(); view.rect(a * dpr, 0, (b - a) * dpr, height); view.clip();
@@ -242,8 +244,9 @@ function draw() {
   side(left, barAt, picture.opaque, () => { view.imageSmoothingEnabled = cam.s * dpr < 4; view.imageSmoothingQuality = 'high'; view.drawImage(picture.canvas, ...box); });
   if (ready) side(barAt, right, vector.opaque, () => { view.imageSmoothingQuality = 'high'; sharp ? view.drawImage(sharp, 0, 0) : view.drawImage(vector.bitmap, ...box); });
 
-  bar.hidden = $('tagA').hidden = $('tagB').hidden = !ready;
-  if (!ready) return;
+  if (ready && editing) drawPicked(box);
+  bar.hidden = $('tagA').hidden = $('tagB').hidden = !ready || editing;
+  if (!ready || editing) return;
   bar.style.cssText = `transform:translateX(${barAt}px);top:${top}px;height:${bottom - top}px`;
   const part = Math.round((barAt - left) / Math.max(1, right - left) * 100);
   bar.setAttribute('aria-valuenow', part); bar.setAttribute('aria-valuetext', `${part}% original`);
@@ -275,7 +278,7 @@ let mode = '', grab = 0, travelled = 0, lastTap = {t: 0, x: 0, y: 0};
 const place = e => { const r = stage.getBoundingClientRect(); return {x: e.clientX - r.left, y: e.clientY - r.top}; };
 
 stage.addEventListener('pointerdown', e => {
-  if (!picture || e.button || e.target.closest('button, #busy')) return;
+  if (!picture || (e.button && !(editing && e.button === 1)) || e.target.closest('button, #busy')) return;
   const p = place(e), onBar = !!e.target.closest('#bar');
   if (picking) {
     e.preventDefault(); if (pointers.size) return;
@@ -286,14 +289,16 @@ stage.addEventListener('pointerdown', e => {
   pointers.set(e.pointerId, p); stage.setPointerCapture(e.pointerId);
   if (pointers.size > 1) { mode = 'pinch'; travelled = 99; document.body.classList.remove('sliding'); return; }
   travelled = 0; mode = onBar ? 'slide' : 'pan';
+  if (editing && e.pointerType !== 'touch' && !e.button && !handed()) { mode = 'pick'; pickFrom = p; stage.focus({preventScroll: true, focusVisible: false}); return; }
   if (onBar) { grab = p.x - barAt; document.body.classList.add('sliding'); bar.focus({preventScroll: true, focusVisible: false}); }
   else { stage.focus({preventScroll: true, focusVisible: false}); if (!isFit()) stage.classList.add('moving'); }
 });
 stage.addEventListener('pointermove', e => {
   if (picking) { if (e.pointerType === 'mouse' || pointers.has(e.pointerId)) aimAt(place(e), e.pointerType); return; }
-  const was = pointers.get(e.pointerId); if (!was) return;
+  const was = pointers.get(e.pointerId); if (!was) { if (editing && e.pointerType === 'mouse') hover(place(e)); return; }
   const p = place(e); pointers.set(e.pointerId, p); travelled += Math.hypot(p.x - was.x, p.y - was.y);
-  if (mode === 'slide') { split = clamp((p.x - grab) / stageW, 0, 1); redraw(); }
+  if (mode === 'pick') { if (travelled > 4) { marquee = [pickFrom, p]; redraw(); } }
+  else if (mode === 'slide') { split = clamp((p.x - grab) / stageW, 0, 1); redraw(); }
   else if (mode === 'pinch' && pointers.size === 2) {
     const other = [...pointers].find(([id]) => id !== e.pointerId)[1], gap = q => Math.hypot(q.x - other.x, q.y - other.y) || 1;
     cam.x += (p.x - was.x) / 2; cam.y += (p.y - was.y) / 2;
@@ -305,6 +310,8 @@ function release(e) {
   if (mode === 'sample') { mode = ''; if (e.type === 'pointerup') takeAim(); else $('loupe').hidden = true; return; }
   if (pointers.size) { mode = 'pan'; return; }
   document.body.classList.remove('sliding'); stage.classList.remove('moving');
+  if (editing && !handed() && e.type === 'pointerup' && (mode === 'pick' || (mode === 'pan' && travelled < 8 && !e.button))) { pickAt(e, place(e)); mode = ''; return; }
+  marquee = null;
   if (e.type === 'pointerup' && mode === 'pan' && travelled < 8) {
     const p = place(e), again = e.timeStamp - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 28;
     lastTap = again ? {t: 0, x: 0, y: 0} : {t: e.timeStamp, ...p};
@@ -315,7 +322,7 @@ function release(e) {
 }
 stage.addEventListener('pointerup', release);
 stage.addEventListener('pointercancel', release);
-stage.addEventListener('pointerleave', () => { if (!pointers.size) $('loupe').hidden = true; });
+stage.addEventListener('pointerleave', () => { if (!pointers.size) { $('loupe').hidden = true; hover(null); } });
 for (const type of ['dragstart', 'selectstart']) stage.addEventListener(type, e => e.preventDefault());
 stage.addEventListener('contextmenu', e => { if (touchDevice) e.preventDefault(); });
 
@@ -352,7 +359,7 @@ stage.addEventListener('keydown', e => {
 const zoomBy = f => picture && glideTo(cam.s * f), zoomFit = () => picture && glideTo(fitScale), zoomFull = () => picture && glideTo(1);
 addEventListener('keydown', e => {
   if (e.key === 'Escape' && picking) { stopPicking(); $('dropper').focus(); return; }
-  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input')) return;
+  if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input')) return;
   const act = {'+': () => zoomBy(1.5), '=': () => zoomBy(1.5), '-': () => zoomBy(1 / 1.5), 0: zoomFit, 1: zoomFull}[e.key];
   if (act) { e.preventDefault(); act(); }
 });
@@ -370,7 +377,7 @@ async function openFile(blob, name) {
     try { image = new Image(); image.src = url; await image.decode(); }
     catch { if (mine === loads) say('That file is not a picture this browser can open. Try PNG, JPG, WebP or GIF.'); URL.revokeObjectURL(url); return; }
   }
-  if (mine !== loads) return;
+  if (mine !== loads || (unsaved() && !(await mayLose('Replace your edited picture?', 'Replace'))) || mine !== loads) return;
   const w = image.naturalWidth || image.width, h = image.naturalHeight || image.height;
   if (!w || !h) { say('That picture has no size of its own. Save it as a PNG first.'); return; }
   const k = Math.min(1, Math.sqrt(QUALITY.best.pixels / (w * h)));
@@ -383,7 +390,7 @@ function show(next) {
   next.opaque = true; for (let i = 3; i < px.length; i += 4) if (px[i] < 255) { next.opaque = false; break; }
   next.colors = sampleColors({data: px, width: next.canvas.width, height: next.canvas.height}); next.palettes = suggestPalettes(next.colors);
   const byHand = !!picture?.palettes.length && !picture.palettes.some(p => sameColors(palette, p));
-  stopPicking(); picture = next; vector = null; split = .5; stageW = 0;
+  stopPicking(); dropEdits(); picture = next; vector = null; split = .5; stageW = 0;
   $('name').textContent = $('name').title = next.name; $('dim').textContent = `${next.w.toLocaleString()} × ${next.h.toLocaleString()}`;
   for (const id of ['fShapes', 'fBytes', 'fSecs']) $(id).textContent = '–';
   const t = $('thumb').getContext('2d'), side = Math.min(next.canvas.width, next.canvas.height); t.clearRect(0, 0, 168, 168); t.imageSmoothingQuality = 'high';
@@ -420,6 +427,7 @@ function fillSize() {
 function refreshActions() {
   const [w, h] = size(), ready = !!vector && !worker && !waiting && !mixing, {label, note} = FORMAT[settings.fmt];
   $('save').disabled = !(ready && w > 0 && h > 0); $('save').textContent = `Save ${label}`;
+  $('edit').disabled = !ready; $('edit').textContent = edited() ? 'Continue editing' : 'Edit shapes';
   $('copy').hidden = settings.fmt !== 'svg'; $('copy').disabled = !ready;
   $('fmtNote').textContent = note; $('qualNote').textContent = QUALITY[settings.qual].note; $('modeNote').textContent = MODE[settings.mode].note;
 }
@@ -460,6 +468,7 @@ $('save').onclick = async () => {
     if (downloads) await downloads.save({filename, data});
     else if (window.claude?.use) { say(downloadsKnown ? 'Saving is not available in this view. Open the page in a browser, or copy the SVG code.' : 'Saving is still getting ready. Try again in a moment.'); return; }
     else { const a = Object.assign(document.createElement('a'), {href: URL.createObjectURL(data), download: filename}); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 6e4); }
+    if (edit) edit.saved = edit.state;
     say(`Saved ${FORMAT[ext].label}, ${w} × ${h}, ${bytesText(data.size)}.`, false);
   } catch (e) {
     if (e?.code !== 'declined') say(SAVE_ERRORS[e?.code] || 'The file could not be saved. Try again, or copy the SVG code.');
@@ -592,6 +601,202 @@ function takeAim() {
 }
 $('dropper').onclick = () => { if (picking) stopPicking(); else startPicking(); };
 $('aimOff').onclick = stopPicking;
+
+/* ================================================================ editing */
+// Shapes are picked on the canvas and changed in edit.js; the SVG text is then written anew.
+let edit = null;                           // {doc, state, picked, past, future, base, saved}; base: the traced vector
+let editing = false, tool = 'shape', spaceHeld = false;
+let marquee = null, pickFrom = null, hovered = null, seed = null;   // seed: the shape a color selection grew from
+let inkStart = null, inkFrame = 0, outlines = null;
+const mac = /Mac|iP/.test(navigator.platform);
+const edited = () => !!edit && edit.state !== edit.doc.first, unsaved = () => edited() && edit.saved !== edit.state;
+const handed = () => tool === 'hand' || spaceHeld;
+const reach = () => vector.limited ? 0 : settings.reach;      // a palette has exact colors already
+
+const pathOf = (cache => shape => { let p = cache.get(shape); if (!p) cache.set(shape, p = new Path2D(shape.d)); return p; })(new WeakMap());
+const inPicture = p => [(p.x - cam.x) / cam.s * vector.vw / picture.w, (p.y - cam.y) / cam.s * vector.vh / picture.h];
+function shapeAt(p) {
+  const [x, y] = inPicture(p); view.setTransform(1, 0, 0, 1, 0, 0);
+  return edit.state.shapes.find(s => s.box[0] <= x && s.box[1] <= y && s.box[2] >= x && s.box[3] >= y && view.isPointInPath(pathOf(s), x, y)) || null;
+}
+function reachedFrom(shape, one) {         // what a click on this shape means with the tool in hand
+  if (tool === 'color') return sameColor(edit.doc, edit.state, shape, reach());
+  return one ? [shape] : withGroups(edit.state, [shape]);
+}
+function select(list) { commitInk(); edit.picked = new Set(list); outlines = null; showEdit(); redraw(); }
+function pickAt(e, p) {
+  const again = e.timeStamp - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 6 && !marquee;
+  lastTap = {t: e.timeStamp, ...p};
+  let list;
+  if (marquee) {
+    const [a, b] = marquee.map(inPicture); marquee = null;
+    list = inside(edit.state, [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]);
+    list = tool === 'color' ? [...new Set(list.flatMap(s => reachedFrom(s)))] : withGroups(edit.state, list); seed = null;
+    if (!e.altKey && (e.shiftKey || e.metaKey || e.ctrlKey)) { select([...edit.picked, ...list]); return; }
+  } else {
+    const shape = shapeAt(p); seed = tool === 'color' ? shape : null;
+    list = shape ? reachedFrom(shape, again && !e.shiftKey) : [];
+    if (!e.altKey && (e.shiftKey || e.metaKey || e.ctrlKey || e.pointerType === 'touch')) {      // add, or take out what was already in
+      const next = new Set(edit.picked), out = next.has(shape); for (const s of list) out ? next.delete(s) : next.add(s);
+      select(next); return;
+    }
+  }
+  if (e.altKey) { const next = new Set(edit.picked); for (const s of list) next.delete(s); select(next); } else select(list);
+}
+function hover(p) {
+  const next = p && !handed() ? shapeAt(p) : null; if (next === hovered) return;
+  hovered = next; if (editing) redraw();
+}
+const PICK = '#1677ff';
+function drawPicked(box) {                 // blue inside white, so it shows on any color
+  const k = box[2] / vector.vw;
+  view.setTransform(k, 0, 0, box[3] / vector.vh, box[0], box[1]); view.lineJoin = 'round';
+  const trace = (path, ...pens) => { for (const [width, color] of pens) { view.lineWidth = width * dpr / k; view.strokeStyle = color; view.stroke(path); } };
+  if (!outlines) { outlines = new Path2D(); for (const s of edit.picked) outlines.addPath(pathOf(s)); }
+  if (hovered && !marquee && !edit.picked.has(hovered)) trace(pathOf(hovered), [3, '#fffc'], [1.25, PICK]);
+  if (edit.picked.size) { view.fillStyle = '#1677ff2e'; view.fill(outlines); trace(outlines, [4.5, '#fff'], [2.25, PICK]); }
+  view.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (marquee) {
+    const [a, b] = marquee, rect = [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(a.x - b.x), Math.abs(a.y - b.y)];
+    view.fillStyle = '#1677ff1f'; view.fillRect(...rect); view.lineWidth = 1; view.strokeStyle = PICK; view.strokeRect(...rect);
+  }
+}
+
+/* one change: a new state, a new SVG, one step to undo */
+function setState(state, picked, repaint = true) {
+  edit.state = state; edit.picked = new Set(picked); outlines = hovered = null;
+  if (state === edit.doc.first) vector = edit.base;
+  else {
+    const {base} = edit, svg = writeSvg(edit.doc, state), old = vector;
+    vector = {...(repaint ? readSvg(svg) : old), svg, limited: base.limited, opaque: base.opaque && !state.cut};
+    if (repaint) vector.bitmap = makeBitmap();
+    vector.facts = {...base.facts, fShapes: state.shapes.length.toLocaleString(), fBytes: bytesText(new Blob([svg]).size)};
+  }
+  showResult(vector); showEdit();
+}
+const moment = () => ({state: edit.state, picked: edit.picked});
+function record(from = moment()) { edit.past.push(from); if (edit.past.length > 100) edit.past.shift(); edit.future = []; }
+function change({state, picked}, repaint) { record(); setState(state, picked, repaint); }
+function travel(from, to) { commitInk(); const next = edit[from].pop(); if (!next) return; edit[to].push(moment()); seed = null; setState(next.state, next.picked); }
+const act = {
+  undo: () => travel('past', 'future'), redo: () => travel('future', 'past'),
+  group: () => { commitInk(); if (edit.picked.size) change(group(edit.doc, edit.state, [...edit.picked], reach(), seed)); },
+  ungroup: () => { commitInk(); if ([...edit.picked].some(s => s.group !== null)) change(ungroup(edit.state, [...edit.picked])); },
+  remove: () => { commitInk(); if (edit.picked.size) change(remove(edit.state, [...edit.picked])); },
+  all: () => select(edit.state.shapes), none: () => select([]),
+  invert: () => select(edit.state.shapes.filter(s => !edit.picked.has(s))),
+  tool: name => { tool = name; seed = null; hover(null); stage.classList.toggle('hand', handed()); for (const b of $('tools').querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === tool); },
+};
+
+/* color: a drag in the picker is one step */
+function commitInk() { if (!inkStart) return; if (inkFrame) { cancelAnimationFrame(inkFrame); inkFrame = 0; paintInk(); } if (edit.state !== inkStart.state) record(inkStart); inkStart = null; showEdit(); }
+let inkNext = '';
+function paintInk() { const {state, picked} = recolor(edit.doc, inkStart.state, [...inkStart.picked], inkNext); setState(state, picked); }
+function inkTo(hex) { inkStart ??= moment(); inkNext = hex; inkFrame ||= requestAnimationFrame(() => { inkFrame = 0; if (inkStart) paintInk(); }); }
+function inkOnce(hex) { commitInk(); if (edit.picked.size) change(recolor(edit.doc, edit.state, [...edit.picked], hex)); }
+$('ink').addEventListener('input', () => inkTo($('ink').value));
+for (const type of ['change', 'blur']) $('ink').addEventListener(type, commitInk);
+$('inkHex').addEventListener('focus', () => $('inkHex').select());
+$('inkHex').addEventListener('input', () => $('inkHex').removeAttribute('aria-invalid'));
+$('inkHex').addEventListener('change', () => { const hex = readHex($('inkHex').value); hex ? inkOnce(hex) : $('inkHex').setAttribute('aria-invalid', 'true'); });
+$('inkHex').addEventListener('keydown', e => { if (e.key === 'Enter') $('inkHex').blur(); });
+$('inks').onclick = e => { const {hex} = e.target.dataset; if (hex) inkOnce(hex); };
+
+/* the panel */
+const colorsIn = list => { const area = new Map(); for (const s of list) { const c = colorOf(edit.doc, s); area.set(c, (area.get(c) || 0) + s.area); } return [...area].sort((p, q) => q[1] - p[1]).map(([hex]) => hex); };
+const plural = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? '' : 's'}`;
+function showEdit() {
+  if (!edit) return;
+  const {state, picked} = edit, list = [...picked], colors = colorsIn(list), grouped = new Set(list.map(s => s.group)), only = grouped.size === 1 && list[0].group !== null;
+  $('editUndo').disabled = !edit.past.length && !inkStart; $('editRedo').disabled = !edit.future.length;
+  $('picked').textContent = list.length ? `${plural(list.length, 'shape')} selected` : 'Nothing selected';
+  $('pickedNote').textContent = !list.length ? (touchDevice ? 'Tap shapes to add or remove them.' : 'Click a shape, or drag a box around several. Shift adds to the selection.')
+    : only && list.length > 1 ? `This group has ${plural(colors.length, 'color')}, so it stays ${plural(list.length, 'shape')}. Give it one color to make it a single shape.` : '';
+  $('pickedNote').hidden = !$('pickedNote').textContent; $('pickedTools').hidden = !list.length; $('reachField').hidden = vector.limited;
+  if (list.length) {
+    $('inks').hidden = colors.length < 2 || colors.length > 24;
+    const inks = $('inks').hidden ? '' : colors.map(hex => `<button type="button" data-hex="${hex}" style="--c:${hex}" aria-label="Make it all ${hex}" title="Make it all ${hex}"></button>`).join('');
+    if ($('inks').innerHTML !== inks) $('inks').innerHTML = inks;
+    $('inkWell').style.setProperty('--c', colors[0]); if (!inkStart) $('ink').value = colors[0];
+    if (document.activeElement !== $('inkHex')) { $('inkHex').value = colors.length > 1 ? '' : colors[0]; $('inkHex').placeholder = plural(colors.length, 'color'); $('inkHex').removeAttribute('aria-invalid'); }
+    $('doGroup').hidden = only && withGroups(state, list).length === list.length; $('doUngroup').hidden = !list.some(s => s.group !== null);
+  }
+  $('noGroups').hidden = !!state.groups.length; $('groups').hidden = !state.groups.length;
+  const typing = $('groups').contains(document.activeElement) && document.activeElement.closest('li')?.dataset.id;
+  $('groups').replaceChildren(...state.groups.map(({id, name}) => {
+    const li = document.createElement('li'), members = state.shapes.filter(s => s.group === id); li.dataset.id = id;
+    if (members.every(s => picked.has(s))) li.setAttribute('aria-current', 'true');
+    li.innerHTML = `<span class="strip" title="${plural(members.length, 'shape')}">${colorsIn(members).slice(0, 5).map(hex => `<i style="background:${hex}"></i>`).join('')}</span><input type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-label="Group name"><button type="button" title="Ungroup"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 15v5h-5M4 4l6 6M20 20l-6-6"/></svg></button>`;
+    li.querySelector('input').value = name; li.querySelector('button').ariaLabel = `Ungroup ${name}`;
+    return li;
+  }));
+  if (typing) $('groups').querySelector(`[data-id="${typing}"] input`)?.focus({preventScroll: true});
+}
+const groupOf = e => { const li = e.target.closest('li'); return li && edit.state.groups.find(g => g.id === +li.dataset.id); };
+const selectGroup = g => { seed = null; select(edit.state.shapes.filter(s => s.group === g.id)); };
+$('groups').addEventListener('click', e => {
+  const g = groupOf(e); if (!g) return;
+  selectGroup(g); if (e.target.closest('button')) act.ungroup();
+});
+$('groups').addEventListener('change', e => { const g = groupOf(e), name = e.target.value.trim(); if (name && name !== g.name) change({state: rename(edit.state, g.id, name), picked: edit.picked}, false); else e.target.value = g.name; });
+$('groups').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input')) e.target.blur(); });
+
+function showReach() { const v = settings.reach; $('reachText').textContent = v ? `Within ${v}` : 'Exact'; $('reach').setAttribute('aria-valuetext', $('reachText').textContent); $('reach').style.setProperty('--p', `${v * 2.5}%`); }
+$('reach').value = settings.reach; showReach();
+$('reach').addEventListener('input', () => { settings.reach = +$('reach').value; showReach(); if (seed && tool === 'color') select(sameColor(edit.doc, edit.state, seed, reach())); });
+$('reach').addEventListener('change', remember);
+
+/* opening and closing */
+function layoutEdit() {
+  const locked = !editing && edited();
+  stage.classList.toggle('editing', editing); stage.classList.toggle('hand', editing && handed());
+  $('tools').hidden = $('editing').hidden = !editing; $('edit').hidden = $('choose').hidden = editing; $('choose').nextElementSibling.hidden = editing;
+  $('locked').hidden = !locked; for (const s of document.querySelectorAll('.tracing')) s.hidden = editing || locked;
+}
+function openEdit() {
+  if ($('edit').disabled) return;
+  stopPicking(); say();
+  edit ??= (doc => ({doc, state: doc.first, picked: new Set(), past: [], future: [], base: vector, saved: null}))(readDoc(vector.svg));
+  editing = true; layoutEdit(); showEdit(); redraw(); stage.focus({preventScroll: true, focusVisible: false});
+}
+function closeEdit() {
+  commitInk(); editing = false; spaceHeld = false; marquee = hovered = seed = null; edit.picked = new Set(); outlines = null;
+  if (!edited()) edit = null;
+  layoutEdit(); refreshActions(); redraw(); $('edit').focus({preventScroll: true});
+}
+function dropEdits() { inkStart = null; cancelAnimationFrame(inkFrame); inkFrame = 0; edit = null; editing = false; marquee = hovered = seed = outlines = null; layoutEdit(); }
+$('edit').onclick = openEdit; $('editDone').onclick = closeEdit;
+$('discard').onclick = async () => { if (await mayLose('Discard your edits?', 'Discard') !== 'go') return; const {base} = edit; dropEdits(); showResult(base); $('edit').focus({preventScroll: true}); };
+$('tools').addEventListener('click', e => { const name = e.target.closest('[data-tool]')?.dataset.tool; if (name) act.tool(name); });
+$('editUndo').onclick = act.undo; $('editRedo').onclick = act.redo;
+$('doGroup').onclick = act.group; $('doUngroup').onclick = act.ungroup; $('doRemove').onclick = act.remove;
+function mayLose(question, go) {           // resolves to '' or 'go'
+  const box = $('leave'); if (box.open) return Promise.resolve('');
+  $('hLeave').textContent = question; $('leaveGo').textContent = go; box.returnValue = ''; box.showModal();
+  return new Promise(done => box.addEventListener('close', () => done(box.returnValue), {once: true}));
+}
+addEventListener('beforeunload', e => { if (unsaved()) e.preventDefault(); });
+
+/* shortcuts */
+const CMD = mac ? '⌘' : 'Ctrl+', SHIFT = mac ? '⇧' : 'Shift+';
+$('keys').lastElementChild.innerHTML = [['Select shapes', 'V'], ['Select the same color', 'W'], ['Move the view', 'H or Space'], ['Add or take out', 'Shift-click'], ['Take out', mac ? 'Option-click' : 'Alt-click'], ['One shape in a group', 'Double-click'],
+  ['Select all', `${CMD}A`], ['Invert selection', `${SHIFT}${CMD}I`], ['Select nothing', 'Esc'], ['Group', `${CMD}G`], ['Ungroup', `${SHIFT}${CMD}G`], ['Remove', 'Delete'], ['Undo', `${CMD}Z`], ['Redo', `${SHIFT}${CMD}Z`]]
+  .map(([what, key]) => `<dt>${what}</dt><dd>${key}</dd>`).join('');
+$('editUndo').title += ` (${CMD}Z)`; $('editRedo').title += ` (${SHIFT}${CMD}Z)`; $('doGroup').title = `${CMD}G`; $('doUngroup').title = `${SHIFT}${CMD}G`; $('doRemove').title = 'Delete';
+addEventListener('keydown', e => {
+  if (!editing || $('leave').open || e.target.closest?.('input[type=text], input[type=number]')) return;
+  const key = e.key.toLowerCase(), cmd = e.metaKey || e.ctrlKey;
+  let run = null;
+  if (cmd && !e.altKey) run = e.shiftKey ? {z: act.redo, g: act.ungroup, a: act.none, i: act.invert}[key] : {z: act.undo, y: act.redo, g: act.group, a: act.all}[key];
+  else if (!cmd && !e.altKey) {
+    run = {v: () => act.tool('shape'), w: () => act.tool('color'), h: () => act.tool('hand'), escape: act.none, delete: act.remove, backspace: act.remove}[key];
+    if (key === ' ' && !e.target.closest?.('button, input, summary, label')) run = () => { spaceHeld = true; hover(null); stage.classList.add('hand'); };
+  }
+  if (run) { e.preventDefault(); if (!e.repeat || key === 'z' || key === 'y') run(); }
+}, true);
+const letSpaceGo = () => { if (spaceHeld) { spaceHeld = false; stage.classList.toggle('hand', editing && handed()); } };
+addEventListener('keyup', e => { if (e.key === ' ') letSpaceGo(); });
+addEventListener('blur', letSpaceGo);
 
 /* =============================================================== controls */
 segmented('mode', MODE, () => { stopPicking(); showPalette(); convert(); refreshActions(); });

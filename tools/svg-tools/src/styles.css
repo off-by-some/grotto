@@ -177,15 +177,58 @@ legend { padding: 0; margin-bottom: 8px; }
 
 #editor { display: grid; gap: 12px; margin-top: 16px; }
 #mix { display: grid; grid-template-columns: 56px minmax(0, 1fr) var(--tap); gap: 8px; }
-#well { position: relative; height: var(--tap); border-radius: 9px; background: var(--c); box-shadow: inset 0 0 0 .5px #0004; cursor: pointer; }
-#well:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-#color { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; opacity: 0; cursor: pointer; }
-#hex { width: 100%; height: var(--tap); padding: 0 12px; border: 1px solid var(--rule); border-radius: 9px; background: none; font-size: 16px; letter-spacing: .02em; }
-#hex:focus { border-color: var(--ink); outline: 0; box-shadow: 0 0 0 1px var(--ink); }
-#hex[aria-invalid=true] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+#well, #inkWell { position: relative; height: var(--tap); border-radius: 9px; background: var(--c); box-shadow: inset 0 0 0 .5px #0004; cursor: pointer; }
+#well:focus-within, #inkWell:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+#color, #ink { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; opacity: 0; cursor: pointer; }
+#hex, #inkHex { width: 100%; height: var(--tap); padding: 0 12px; border: 1px solid var(--rule); border-radius: 9px; background: none; font-size: 16px; letter-spacing: .02em; }
+#hex:focus, #inkHex:focus { border-color: var(--ink); outline: 0; box-shadow: 0 0 0 1px var(--ink); }
+#hex[aria-invalid=true], #inkHex[aria-invalid=true] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 #dropper { display: grid; place-items: center; height: var(--tap); border-radius: 9px; box-shadow: inset 0 0 0 1px var(--rule); }
 #dropper svg { width: 20px; height: 20px; }
 #dropper[aria-pressed=true] { background: var(--ink); color: var(--paper); }
+
+/* ---------- editing ---------- */
+#edit { margin-top: 24px; }
+#editDone { padding: 12px; margin: -12px; }
+#stage.editing { cursor: default; }
+#stage.editing.hand { cursor: grab; }
+#stage.editing.moving { cursor: grabbing; }
+#tools { left: 16px; top: 16px; bottom: auto; display: flex; padding: 3px; }
+#tools button { width: var(--tap); height: var(--tap); display: grid; place-items: center; border-radius: 9px; }
+#tools svg { width: 20px; height: 20px; }
+#tools [aria-pressed=true] { background: var(--ink); color: var(--paper); }
+#tools button:disabled { opacity: .35; }
+#tools button:focus-visible { outline-offset: -2px; }
+#tools i { width: 1px; margin: 9px 4px; background: var(--rule); }
+
+#pickedTools { display: grid; gap: 12px; margin-top: 4px; }
+#inks { display: flex; flex-wrap: wrap; gap: 8px; }
+#inks button { width: 32px; height: 32px; border-radius: 8px; background: var(--c); box-shadow: inset 0 0 0 .5px #0004; }
+#inkMix { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 8px; }
+#pickedActs { display: flex; gap: 8px; }
+#pickedActs .btn { height: 44px; padding: 0 12px; }
+
+#groups { list-style: none; display: grid; gap: 2px; margin: 8px -8px 0; padding: 0; }
+#groups li { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding-left: 8px; border-radius: 9px; cursor: pointer; }
+#groups li[aria-current=true] { background: var(--well); }
+#groups .strip { display: flex; }
+#groups .strip i { width: 9px; }
+#groups .strip i:only-child { width: 18px; border-radius: 5px; }
+#groups input { height: var(--tap); border: 0; padding: 0 4px; background: none; font-size: 16px; font-weight: 550; border-radius: 6px; text-overflow: ellipsis; }
+#groups input:focus-visible { outline-offset: -4px; }
+#groups button { width: var(--tap); height: var(--tap); display: grid; place-items: center; color: var(--soft); }
+#groups svg { width: 18px; height: 18px; }
+@media (min-width: 761px) and (pointer: fine) { #groups input { font-size: 15px; } }
+
+#keys summary { cursor: pointer; }
+#keys dl { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; margin-top: 12px; font-size: 13px; line-height: 18px; }
+#keys dt { color: var(--soft); }
+#keys dd { text-align: right; font-weight: 550; }
+
+#leave { width: min(400px, calc(100% - 32px)); padding: 24px; border: 0; border-radius: 18px; background: var(--paper); color: var(--ink); box-shadow: 0 0 0 .5px #0003, 0 20px 60px #0005; }
+#leave::backdrop { background: #0006; }
+#leave p { margin: 8px 0 20px; color: var(--soft); }
+#leave div { display: flex; gap: 8px; }
 
 /* eyedropper: the whole original shows, with a magnifier beside the pointer */
 #stage.picking, #stage.picking * { cursor: crosshair; }
@@ -218,11 +261,13 @@ legend { padding: 0; margin-bottom: 8px; }
 #msg.bad { color: var(--accent); }
 
 @media (hover: hover) {
-  #zoom button:hover:not(:disabled), #busy button:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); }
+  #zoom button:hover:not(:disabled), #busy button:hover, #tools button:not([aria-pressed=true]):hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 8%, transparent); }
   .btn:not(.main):hover:not(:disabled) { background: var(--well); }
   .btn.main:hover:not(:disabled) { opacity: .86; }
   .seg label:hover { color: var(--ink); }
   #rows label:hover, #add:hover, #dropper:not([aria-pressed=true]):hover { color: var(--ink); background: var(--well); }
+  #groups li:hover { background: var(--well); }
+  #groups button:hover { color: var(--ink); }
   .link:hover { color: var(--ink); text-decoration-color: currentColor; }
 }
 
@@ -238,8 +283,9 @@ legend { padding: 0; margin-bottom: 8px; }
   #zoom { right: 12px; }
   #busy { left: 12px; width: calc(100% - 24px); }
   .busy #zoom { display: none; }
+  #tools { left: 12px; top: 12px; }
   #foot { position: sticky; bottom: 0; z-index: 1; padding: 12px 20px calc(12px + env(safe-area-inset-bottom, 0px)); }
 }
 @media (max-height: 520px) and (orientation: landscape) { body { grid-template-columns: minmax(0, 1fr) 320px; } #scroll { padding: 20px; } #foot { padding: 12px 20px; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
-@media (forced-colors: active) { .seg label:has(:checked), #rows label:has(:checked) { outline: 2px solid; } .swatch::after, .strip i, .chip, #well { forced-color-adjust: none; } #fill { background: Highlight; } }
+@media (forced-colors: active) { .seg label:has(:checked), #rows label:has(:checked) { outline: 2px solid; } .swatch::after, .strip i, .chip, #well, #inkWell, #inks button { forced-color-adjust: none; } #fill { background: Highlight; } }
