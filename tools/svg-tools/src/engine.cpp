@@ -1,6 +1,4 @@
-// bayesvec core: bitmap in, SVG out.  C++ port of bayesvec.py for WebAssembly.
-// The stages, objective and constants are the same; region merging uses
-// linear-time bucket passes where the Python version sorted.
+// bayesvec core: bitmap in, SVG out.  C++ for WebAssembly.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -185,10 +183,15 @@ static void dissolve_blends(f64 lam) {
   }
 }
 // Swap moves: boundary pixels move to the neighbour with least colour error + local boundary.
-static void refine_labels() {
+struct Ink { f32 lab[3], rgb[3]; int alpha; };     // one palette colour
+static vector<Ink> inks;                           // empty: unlimited colours
+static vector<uint8_t> own;                        // palette entry of each region; inks.size() marks see-through areas
+static void group_by_ink();
+static void refine_labels(bool limited = false) {
   static const int HW[9] = {1, 2, 3, 4, 4, 4, 3, 2, 1}; vector<uint8_t> dirty(lab.size(), 1); Stat s; vector<std::pair<i32, i32>> ch;
   for (int pass = 0; pass < 25; pass++) { progress(1, 0.8 + 0.1 * pass / 25);
-    if (pass % 5 == 0) { s = stats(img); std::fill(dirty.begin(), dirty.end(), 1); }
+    if (pass % 5 == 0 && !(limited && pass)) { s = stats(img); std::fill(dirty.begin(), dirty.end(), 1);
+      if (limited) for (i32 i = 0; i < K; i++) if (own[i] < inks.size()) memcpy(&s.m[(size_t)i * 3], inks[own[i]].lab, 12); }
     ch.clear();
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { size_t p = (size_t)y * W + x; if (!dirty[p]) continue; dirty[p] = 0; i32 l0 = lab[p], cand[5] = {l0}; int n = 1;
       auto add = [&](i32 l) { for (int i = 0; i < n; i++) if (cand[i] == l) return; cand[n++] = l; };
@@ -197,13 +200,38 @@ static void refine_labels() {
       int same[5] = {0}, tot = 0;
       for (int v = max(0, y - 4); v <= min(H - 1, y + 4); v++) { int r = HW[v - y + 4], u0 = max(0, x - r), u1 = min(W - 1, x + r); tot += u1 - u0 + 1; const i32 *q = &lab[(size_t)v * W];
         for (int i = 0; i < n; i++) { int t = 0; for (int u = u0; u <= u1; u++) t += q[u] == cand[i]; same[i] += t; } }
-      f32 best = 1e30f; i32 bl = l0;
-      for (int i = 0; i < n; i++) { f32 d = BETA * (1.f - (f32)same[i] / tot); for (int c = 0; c < 3; c++) { f32 t = img[p * 3 + c] - s.m[(size_t)cand[i] * 3 + c]; d += t * t; } if (d < best) { best = d; bl = cand[i]; } }
+      f32 best = 1e30f, beta = BETA; i32 bl = l0;
+      // Palette colours lie far apart, so the border price grows with their contrast.
+      if (limited) for (int i = 1; i < n; i++) { f32 q = 0; for (int c = 0; c < 3; c++) { f32 t = s.m[(size_t)cand[i] * 3 + c] - s.m[(size_t)l0 * 3 + c]; q += t * t; } beta = max(beta, 0.2f * q); }
+      for (int i = 0; i < n; i++) { f32 d = beta * (1.f - (f32)same[i] / tot); for (int c = 0; c < 3; c++) { f32 t = img[p * 3 + c] - s.m[(size_t)cand[i] * 3 + c]; d += t * t; } if (d < best) { best = d; bl = cand[i]; } }
       if (bl != l0) ch.push_back({(i32)p, bl}); }
     for (auto &c : ch) { lab[c.first] = c.second; int x = c.first % W, y = c.first / W; for (int v = max(0, y - 4); v <= min(H - 1, y + 4); v++) memset(&dirty[(size_t)v * W + max(0, x - 4)], 1, min(W - 1, x + 4) - max(0, x - 4) + 1); }
     if (ch.size() < 50) break;
   }
-  relabel();
+  if (limited) group_by_ink(); else relabel();
+}
+// Join neighbours that share a palette colour; every label is again one connected shape.
+static void group_by_ink() {
+  vector<uint8_t> px(lab.size()); for (size_t p = 0; p < px.size(); p++) lab[p] = px[p] = own[lab[p]];
+  relabel(); own.resize(K); for (size_t p = 0; p < px.size(); p++) own[lab[p]] = px[p];
+}
+// Restrict the picture to the palette: nearest colour per region, then swap moves, then
+// recolour moves that take a neighbour's colour when the border saved is worth the extra error.
+static void limit_colors(f64 lam, const vector<uint8_t> &clear) {
+  int n = inks.size(); Stat s = stats(img); own.assign(K, n);
+  auto cost = [&](i32 i, int k) { f32 d = 0; for (int c = 0; c < 3; c++) { f32 t = s.m[(size_t)i * 3 + c] - inks[k].lab[c]; d += t * t; } return d; };
+  for (i32 i = 0; i < K; i++) if (clear.empty() || !clear[i]) { f32 b = 1e30f; for (int k = 0; k < n; k++) { f32 d = cost(i, k); if (d < b) { b = d; own[i] = k; } } }
+  group_by_ink(); refine_labels(true);
+  for (int it = 0; it < 40; it++) {
+    s = stats(img); Edges e = adjacency(); vector<f32> len((size_t)K * n), best(K, 1.f); vector<uint8_t> to(K), wait(K);
+    for (size_t q = 0; q < e.a.size(); q++) { i32 i = e.a[q], j = e.b[q]; if (own[j] < n) len[(size_t)i * n + own[j]] += e.L[q]; if (own[i] < n) len[(size_t)j * n + own[i]] += e.L[q]; }
+    for (i32 i = 0; i < K; i++) if (own[i] < n) for (int k = 0; k < n; k++) { f32 l = len[(size_t)i * n + k]; if (!l || k == own[i]) continue;
+      f32 g = s.n[i] * (cost(i, k) - cost(i, own[i])) / (lam * (l + PER_REGION)); if (g < best[i]) { best[i] = g; to[i] = k; } }
+    for (size_t q = 0; q < e.a.size(); q++) { i32 i = e.a[q], j = e.b[q]; if (best[i] < 1 && best[j] < 1) wait[best[i] <= best[j] ? j : i] = 1; }   // never move two neighbours at once
+    bool any = false; for (i32 i = 0; i < K; i++) if (best[i] < 1 && !wait[i]) { own[i] = to[i]; any = true; }
+    if (!any) break;
+    group_by_ink();
+  }
 }
 static void segment(f64 lam) {
   size_t N = (size_t)W * H; lab.resize(N); for (size_t i = 0; i < N; i++) lab[i] = i; K = N;
@@ -402,12 +430,15 @@ static void num(std::string &o, i32 v, bool first) { if (v < 0) { o += '-'; v = 
 static void hex(std::string &o, const int *c) { char b[8]; snprintf(b, 8, "#%02x%02x%02x", c[0], c[1], c[2]); if (b[1] == b[2] && b[3] == b[4] && b[5] == b[6]) { b[2] = b[3]; b[3] = b[5]; b[4] = 0; } o += b; }
 static void put_seg(std::string &o, Q2 a, Q2 b, Q2 c, Q2 e) { f64 dx = e.x - a.x, dy = e.y - a.y, n = hypot(dx, dy); f64 dev = n == 0 ? 0 : max(fabs(dx * (b.y - a.y) - dy * (b.x - a.x)), fabs(dx * (c.y - a.y) - dy * (c.x - a.x))) / n;
   if (n > 0 && dev < 1) { o += 'l'; num(o, e.x - a.x, true); num(o, e.y - a.y, false); } else if (n > 0 || b.x != a.x || b.y != a.y) { o += 'c'; num(o, b.x - a.x, true); num(o, b.y - a.y, false); num(o, c.x - a.x, false); num(o, c.y - a.y, false); num(o, e.x - a.x, false); num(o, e.y - a.y, false); } }
+// With a palette, shapes are written colour by colour, each colour in a group of its own.
 static void write_svg(const vector<Shade> &sh, int w0, int h0, const vector<uint8_t> &hidden) {
   size_t A = arcs.size(); vector<vector<Q2>> Q(A); vector<std::string> fwd(A); vector<vector<std::pair<i32, bool>>> inc(K);
   for (size_t i = 0; i < A; i++) { for (Bez &b : curves[i]) { for (P2 p : b.p) Q[i].push_back({(i32)lround(p.x * 10), (i32)lround(p.y * 10)}); size_t n = Q[i].size(); put_seg(fwd[i], Q[i][n - 4], Q[i][n - 3], Q[i][n - 2], Q[i][n - 1]); } if (arcs[i].r >= 0) inc[arcs[i].r].push_back({(i32)i, false}); if (arcs[i].l >= 0) inc[arcs[i].l].push_back({(i32)i, true}); }
-  vector<i32> ord(K), rank(K); for (i32 i = 0; i < K; i++) ord[i] = i; std::stable_sort(ord.begin(), ord.end(), [](i32 a, i32 b) { return areas[a] > areas[b]; }); for (i32 i = 0; i < K; i++) rank[ord[i]] = i;
-  std::string defs, under, body, d, col; auto key = [](Q2 q) { return (int64_t)q.x << 32 | (uint32_t)q.y; }; char buf[400];
-  for (i32 r : ord) { if (hidden.size() && hidden[r]) continue; auto &I = inc[r]; std::unordered_map<int64_t, vector<int>> at; for (int i = 0; i < (int)I.size(); i++) at[key(I[i].second ? Q[I[i].first].back() : Q[I[i].first][0])].push_back(i);
+  vector<i32> ord(K), rank(K); for (i32 i = 0; i < K; i++) ord[i] = i; vector<f64> total(inks.size() + 1); if (inks.size()) for (i32 i = 0; i < K; i++) total[own[i]] += areas[i];
+  std::stable_sort(ord.begin(), ord.end(), [&](i32 a, i32 b) { if (inks.size() && own[a] != own[b]) return total[own[a]] != total[own[b]] ? total[own[a]] > total[own[b]] : own[a] < own[b]; return areas[a] > areas[b]; }); for (i32 i = 0; i < K; i++) rank[ord[i]] = i;
+  std::string defs, under, body, d, col; auto key = [](Q2 q) { return (int64_t)q.x << 32 | (uint32_t)q.y; }; char buf[400]; int group = -1;
+  auto solid = [&](i32 r) { return inks.empty() || (own[r] < inks.size() && inks[own[r]].alpha == 255); };
+  for (i32 r : ord) { if (hidden.size() && hidden[r]) continue; if (inks.size() && own[r] != group) { body += group < 0 ? "<g>\n" : "</g>\n<g>\n"; group = own[r]; } auto &I = inc[r]; std::unordered_map<int64_t, vector<int>> at; for (int i = 0; i < (int)I.size(); i++) at[key(I[i].second ? Q[I[i].first].back() : Q[I[i].first][0])].push_back(i);
     d.clear(); vector<uint8_t> used(I.size());
     for (size_t s = 0; s < I.size(); s++) { if (used[s]) continue; Q2 st = I[s].second ? Q[I[s].first].back() : Q[I[s].first][0], cur = st; int nx = s; d += 'M'; num(d, st.x, true); num(d, st.y, false);
       while (nx >= 0) { used[nx] = 1; auto &q = Q[I[nx].first]; if (I[nx].second) { for (int j = (int)q.size() - 4; j >= 0; j -= 4) put_seg(d, q[j + 3], q[j + 2], q[j + 1], q[j]); cur = q[0]; } else { d += fwd[I[nx].first]; cur = q.back(); }
@@ -415,15 +446,21 @@ static void write_svg(const vector<Shade> &sh, int w0, int h0, const vector<uint
       d += 'z'; }
     col.clear(); if (sh[r].on) { const Shade &s = sh[r]; std::string a, b; hex(a, s.a); hex(b, s.b); snprintf(buf, 400, "<linearGradient id=\"g%d\" x1=\"%.1f\" y1=\"%.1f\" x2=\"%.1f\" y2=\"%.1f\" gradientUnits=\"userSpaceOnUse\"><stop stop-color=\"%s\"/><stop offset=\"1\" stop-color=\"%s\"/></linearGradient>\n", r, s.x0, s.y0, s.x1, s.y1, a.c_str(), b.c_str()); defs += buf; col = "url(#g" + std::to_string(r) + ")"; }
     else { int c[3]; for (int i = 0; i < 3; i++) c[i] = lround(C[(size_t)r * 3 + i]); hex(col, c); }
-    body += "<path fill=\"" + col + "\" d=\"" + d + "\"/>\n"; d.clear();
-    for (auto &p : I) { Arc &a = arcs[p.first]; if (a.l < 0 || a.r < 0) continue; i32 o = p.second ? a.r : a.l; if (rank[o] <= rank[r] || (hidden.size() && hidden[o])) continue; d += 'M'; num(d, Q[p.first][0].x, true); num(d, Q[p.first][0].y, false); d += fwd[p.first]; }
+    body += "<path fill=\"" + col + "\" d=\"" + d + "\""; if (!solid(r)) { snprintf(buf, 400, " fill-opacity=\"%.3g\"", inks[own[r]].alpha / 255.); body += buf; } body += "/>\n"; d.clear();
+    for (auto &p : I) { Arc &a = arcs[p.first]; if (a.l < 0 || a.r < 0) continue; i32 o = p.second ? a.r : a.l; if (rank[o] <= rank[r] || (hidden.size() && hidden[o]) || !solid(r) || !solid(o)) continue; d += 'M'; num(d, Q[p.first][0].x, true); num(d, Q[p.first][0].y, false); d += fwd[p.first]; }
     if (d.size()) under += "<path stroke=\"" + col + "\" d=\"" + d + "\"/>\n"; }
-  snprintf(buf, 400, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %d %d\" width=\"%d\" height=\"%d\" preserveAspectRatio=\"none\">\n<defs>\n", W, H, w0, h0); svg = buf; svg.reserve(svg.size() + defs.size() + under.size() + body.size() + 200); svg += defs; snprintf(buf, 400, "</defs>\n<g fill=\"none\" stroke-width=\"%.3g\">\n", 1.5 * max(1., (f64)W / w0)); svg += buf; svg += under; svg += "</g>\n"; svg += body; svg += "</svg>\n";
+  snprintf(buf, 400, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %d %d\" width=\"%d\" height=\"%d\" preserveAspectRatio=\"none\">\n<defs>\n", W, H, w0, h0); svg = buf; svg.reserve(svg.size() + defs.size() + under.size() + body.size() + 200); svg += defs; snprintf(buf, 400, "</defs>\n<g fill=\"none\" stroke-width=\"%.3g\">\n", 1.5 * max(1., (f64)W / w0)); svg += buf; svg += under; svg += "</g>\n"; svg += body; if (group >= 0) svg += "</g>\n"; svg += "</svg>\n";
 }
 
 // ------------------------------------------------------------------- driver
-static vector<uint8_t> input;
+static vector<uint8_t> input, palette; static vector<i32> base;   // base: labels of the unlimited segmentation
 EXPORT("input_ptr") uint8_t *input_ptr(int bytes) { input.assign(bytes, 0); return input.data(); }
+// Optional inputs, set before run(): RGBA palette entries, and labels saved from an
+// earlier run on the same picture and settings, which skip the search for shapes.
+EXPORT("palette_ptr") uint8_t *palette_ptr(int colors) { palette.assign((size_t)min(max(colors, 0), 64) * 4, 0); return palette.data(); }
+EXPORT("labels_ptr") i32 *labels_ptr(int count) { base.assign(count, 0); return base.data(); }
+EXPORT("labels") i32 *labels() { return base.data(); }
+EXPORT("labels_len") int labels_len() { return base.size(); }
 EXPORT("svg_ptr") const char *svg_ptr() { return svg.data(); }
 EXPORT("svg_len") int svg_len() { return svg.size(); }
 EXPORT("run") int run(int w, int h, f64 detail, f64 max_pixels) {
@@ -434,10 +471,18 @@ EXPORT("run") int run(int w, int h, f64 detail, f64 max_pixels) {
     int k = solid ? std::max_element(far, far + 8) - far : 0; for (size_t i = 0; i < N; i++) for (int c = 0; c < 3; c++) px[i * 3 + c] = px[i * 3 + c] * al[i] + (k >> (2 - c) & 1) * 255.f * (1 - al[i]); al = resize(al, w, h, 1, W, H); }
   vector<uint8_t>().swap(input); rgb = resize(px, w, h, 3, W, H); vector<f32>().swap(px); for (f32 &v : rgb) v = min(max(v, 0.f), 255.f);
   size_t M = (size_t)W * H; img.resize(M * 3); for (size_t i = 0; i < M; i++) to_lab(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], &img[i * 3]);
-  segment(PRICE * z / (detail * detail)); vector<f32>().swap(img); progress(2, 0);
-  planar_map(); Stat s = stats(rgb); C.assign(s.m.begin(), s.m.end()); vector<uint8_t> hidden; if (clear) { vector<f64> a(K); for (size_t i = 0; i < M; i++) a[lab[i]] += al[i]; hidden.resize(K); for (i32 i = 0; i < K; i++) hidden[i] = a[i] / s.n[i] < .5; }
+  f64 lam = PRICE * z / (detail * detail);
+  if (base.size() == M) { lab = base; K = 1 + *std::max_element(lab.begin(), lab.end()); } else { segment(lam); base = lab; }
+  vector<uint8_t> hidden; if (clear) { vector<f64> a(K), c(K); for (size_t i = 0; i < M; i++) { a[lab[i]] += al[i]; c[lab[i]]++; } hidden.resize(K); for (i32 i = 0; i < K; i++) hidden[i] = a[i] / max(c[i], 1.) < .5; }
+  inks.clear(); for (size_t i = 0; i < palette.size(); i += 4) { Ink k; for (int c = 0; c < 3; c++) k.rgb[c] = palette[i + c]; to_lab(k.rgb[0], k.rgb[1], k.rgb[2], k.lab); k.alpha = palette[i + 3]; inks.push_back(k); }
+  if (inks.size()) { progress(4, 0); limit_colors(lam, hidden); hidden.assign(K, 0); for (i32 i = 0; i < K; i++) hidden[i] = own[i] == inks.size() || !inks[own[i]].alpha; }
+  vector<f32>().swap(img); progress(2, 0);
+  planar_map(); Stat s = stats(rgb); C.assign(s.m.begin(), s.m.end());
   R.resize(M * 3); res.resize(M * 3); psf = 0; optimize(ITERS); progress(3, 0);
   fit_curves(TOL * z); vector<P2> fV; vector<Edge> fE; flatten(fV, fE); progress(3, .3); for (int i = 0; i < 8; i++) { rasterize(fV, fE); residual(); update_colors(fV, fE); }
-  for (auto *v : {&R, &res}) vector<f32>().swap(*v); progress(3, .7); write_svg(fit_shading(), w, h, hidden);
+  for (auto *v : {&R, &res}) vector<f32>().swap(*v); progress(3, .7);
+  // Outlines were fitted with the picture's own colours, which keeps edges true; now paint with the palette's.
+  if (inks.size()) for (i32 i = 0; i < K; i++) if (own[i] < inks.size()) for (int c = 0; c < 3; c++) C[(size_t)i * 3 + c] = inks[own[i]].rgb[c];
+  write_svg(inks.size() ? vector<Shade>(K) : fit_shading(), w, h, hidden);
   vector<f32>().swap(rgb); vector<i32>().swap(lab); int k = 0; for (i32 i = 0; i < K; i++) k += !(hidden.size() && hidden[i]); progress(3, 1); return k;
 }

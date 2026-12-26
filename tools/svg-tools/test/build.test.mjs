@@ -13,7 +13,14 @@ test('build emits a self-contained page', () => {
   assert.doesNotMatch(html, /<!-- (?:styles|script) -->/);
 });
 
-test('embedded engine traces a picture to SVG', async () => {
+// A red square on white.
+const size = 48;
+const redSquare = new Uint8Array(size * size * 4).fill(255);
+for (let y = 12; y < 36; y++) {
+  for (let x = 12; x < 36; x++) redSquare.set([220, 30, 30], (y * size + x) * 4);
+}
+
+async function trace({ palette, labels } = {}) {
   // "AGFzbQ" is the WebAssembly magic number in base64.
   const wasm = Buffer.from(html.match(/"(AGFzbQ[A-Za-z0-9+/=]+)"/)[1], 'base64');
   const module = await WebAssembly.compile(wasm);
@@ -24,18 +31,44 @@ test('embedded engine traces a picture to SVG', async () => {
   const engine = (await WebAssembly.instantiate(module, imports)).exports;
   engine._initialize();
 
-  // A red square on white.
-  const size = 48;
-  const pixels = new Uint8Array(size * size * 4).fill(255);
-  for (let y = 12; y < 36; y++) {
-    for (let x = 12; x < 36; x++) pixels.set([220, 30, 30], (y * size + x) * 4);
-  }
-  const input = engine.input_ptr(pixels.length) >>> 0;
-  new Uint8Array(engine.memory.buffer).set(pixels, input);
+  const put = (pointer, bytes) => new Uint8Array(engine.memory.buffer).set(bytes, pointer >>> 0);
+  put(engine.input_ptr(redSquare.length), redSquare);
+  if (palette) put(engine.palette_ptr(palette.length), palette.flat());
+  if (labels) put(engine.labels_ptr(labels.length / 4), labels);
+  const shapes = engine.run(size, size, 1, 1e6);
+  const read = (pointer, length) => new Uint8Array(engine.memory.buffer, pointer >>> 0, length).slice();
+  return {
+    shapes,
+    svg: new TextDecoder().decode(read(engine.svg_ptr(), engine.svg_len())),
+    labels: read(engine.labels(), engine.labels_len() * 4),
+  };
+}
+const fills = (svg) => [...svg.matchAll(/<path fill="([^"]+)"/g)].map((match) => match[1]).sort();
 
-  assert.equal(engine.run(size, size, 1, 1e6), 2);
-  const bytes = new Uint8Array(engine.memory.buffer, engine.svg_ptr() >>> 0, engine.svg_len());
-  const svg = new TextDecoder().decode(bytes);
+test('embedded engine traces a picture to SVG', async () => {
+  const { shapes, svg } = await trace();
+  assert.equal(shapes, 2);
   assert.match(svg, /^<svg [\s\S]+<\/svg>\n$/);
   assert.match(svg, /<path fill="/);
+});
+
+test('a palette limits the colors, one group each', async () => {
+  const { shapes, svg } = await trace({ palette: [[0, 0, 255, 255], [250, 240, 230, 255], [200, 60, 40, 255]] });
+  assert.equal(shapes, 2);
+  assert.deepEqual(fills(svg), ['#c83c28', '#faf0e6']);
+  assert.equal(svg.match(/<g>/g).length, 2);
+});
+
+test('palette opacity fades a color or cuts it out', async () => {
+  const faded = await trace({ palette: [[255, 255, 255, 0], [220, 30, 30, 128]] });
+  assert.equal(faded.shapes, 1);
+  assert.deepEqual(fills(faded.svg), ['#dc1e1e']);
+  assert.match(faded.svg, /fill-opacity="0.502"/);
+});
+
+test('saved labels give the same result as a full run', async () => {
+  const palette = [[255, 255, 255, 255], [220, 30, 30, 255]];
+  const full = await trace({ palette });
+  const reused = await trace({ palette, labels: full.labels });
+  assert.equal(reused.svg, full.svg);
 });

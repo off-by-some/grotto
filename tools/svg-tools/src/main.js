@@ -1,4 +1,5 @@
 import ENGINE_WASM from './engine.cpp'; // compiled to WebAssembly by build.mjs
+import { MAX_COLORS, MIN_COLORS, fromHex, missingColor, readHex, sampleColors, suggestPalettes, toHex } from './palette.js';
 
 /* ================================================================ helpers */
 const $ = id => document.getElementById(id);
@@ -21,13 +22,19 @@ const FORMAT = {
   webp: {label: 'WebP', mime: 'image/webp', note: 'Smaller than PNG. Keeps transparency.'},
 };
 const PRESET = {1: {label: 'Original'}, 2: {label: '2×'}, '4k': {label: '4K'}, own: {label: 'Custom'}};
+const MODE = {
+  unlimited: {label: '<span class="chip all"></span>Unlimited', note: 'Every shade in the picture, with soft gradients.'},
+  custom: {label: '<span class="chip few"></span>Custom', note: 'Only the colors you choose, each one flat.'},
+};
 const STORE = 'p2v';
-const settings = {detail: 0, qual: 'balanced', fmt: 'svg', preset: '1'};
+const settings = {detail: 0, qual: 'balanced', fmt: 'svg', preset: '1', mode: 'unlimited', count: 6};
 try {
   const saved = JSON.parse(localStorage.getItem(STORE)) || {};
   if (Number.isFinite(saved.detail)) settings.detail = clamp(Math.round(saved.detail), -10, 10);
   if (saved.qual in QUALITY) settings.qual = saved.qual;
   if (saved.fmt in FORMAT) settings.fmt = saved.fmt;
+  if (saved.mode in MODE) settings.mode = saved.mode;
+  if (Number.isFinite(saved.count)) settings.count = saved.count;
   if (saved.preset in PRESET && saved.preset !== 'own') settings.preset = saved.preset;
 } catch { /* private mode: defaults are fine */ }
 function remember() { try { localStorage.setItem(STORE, JSON.stringify(settings)); } catch { /* same */ } }
@@ -39,8 +46,8 @@ function segmented(id, options, onChange) {
 }
 
 /* ================================================================== state */
-let picture = null;   // {canvas, w, h, name, opaque, sample}; w and h are the true size
-let vector = null;    // {svg, vw, vh, line, items, bitmap}
+let picture = null;   // {canvas, w, h, name, opaque, sample, colors, labels, free}; w and h are the true size
+let vector = null;    // {svg, vw, vh, line, items, bitmap, opaque, limited, facts}
 let worker = null, core = null;
 
 function say(text = '', bad = true) {
@@ -49,22 +56,26 @@ function say(text = '', bad = true) {
 
 /* ============================================================= conversion */
 // Runs inside a worker, so the page stays responsive while it computes.
-async function work({data: {module, pixels, w, h, detail, max}}) {
+async function work({data: {module, pixels, w, h, detail, max, palette, labels}}) {
   try {
     const imports = {};
     for (const i of WebAssembly.Module.imports(module)) (imports[i.module] ??= {})[i.name] = () => 0;
     imports.env.progress = (stage, part) => postMessage({stage, part});
     const x = (await WebAssembly.instantiate(module, imports)).exports;
     x._initialize?.();
-    const at = x.input_ptr(pixels.length) >>> 0;
-    new Uint8Array(x.memory.buffer).set(pixels, at);
+    const put = (at, bytes) => new Uint8Array(x.memory.buffer).set(bytes, at >>> 0);
+    put(x.input_ptr(pixels.length), pixels);
+    if (palette) put(x.palette_ptr(palette.length / 4), palette);
+    if (labels) put(x.labels_ptr(labels.length / 4), labels);
     const shapes = x.run(w, h, detail, max);
     const svg = new Uint8Array(x.memory.buffer, x.svg_ptr() >>> 0, x.svg_len()).slice();
-    postMessage({shapes, svg}, [svg.buffer]);
+    // the shapes found, before any palette: a later run on the same picture starts from them
+    const found = labels ? null : new Uint8Array(x.memory.buffer, x.labels() >>> 0, x.labels_len() * 4).slice();
+    postMessage({shapes, svg, found}, found ? [svg.buffer, found.buffer] : [svg.buffer]);
   } catch (error) { postMessage({error: String(error?.message || error)}); }
 }
 const workerUrl = URL.createObjectURL(new Blob([`onmessage = ${work}`], {type: 'text/javascript'}));
-const STAGES = [['Preparing', 0, .02], ['Finding shapes', .02, .52], ['Fitting outlines', .52, .92], ['Drawing curves', .92, 1]];
+const STAGES = [['Preparing', 0, .02], ['Finding shapes', .02, .52], ['Fitting outlines', .52, .92], ['Drawing curves', .92, 1], ['Matching colors', .5, .52]];
 
 function progress(text, part) {
   if ($('step').textContent !== text) $('step').textContent = text;
@@ -81,9 +92,12 @@ function pauseWork(text) {                 // cancelled or failed: offer another
   refreshActions();
 }
 async function convert() {
+  clearTimeout(waiting); waiting = 0;
   if (!picture) return;
   endWork(); say();
-  const job = picture, started = performance.now();
+  const job = picture, started = performance.now(), key = `${settings.detail} ${settings.qual}`;
+  const colors = settings.mode === 'custom' ? palette.map(c => ({...c})) : null;
+  if (!colors && job.free?.key === key) { showResult(job.free.vector); return; }
   $('busy').hidden = false; $('busy').classList.remove('stopped'); $('stage').classList.add('busy'); $('cancel').textContent = 'Cancel';
   progress('Preparing', 0);
   try { core ??= await WebAssembly.compile(ENGINE_WASM); }
@@ -105,15 +119,26 @@ async function convert() {
     if (data.error) { console.error(data.error); fail(); return; }
     if (!data.svg) { const [text, a, b] = STAGES[data.stage]; progress(text, a + (b - a) * data.part); return; }
     endWork();
+    if (data.found) job.labels = {key, data: data.found};
     vector = readSvg(new TextDecoder().decode(data.svg));
-    const k = Math.min(2, (touchDevice ? 2048 : 3000) / Math.max(job.w, job.h));
-    vector.bitmap = render(Math.max(1, Math.round(job.w * k)), Math.max(1, Math.round(job.h * k)));
-    $('fShapes').textContent = data.shapes.toLocaleString();
-    $('fBytes').textContent = bytesText(data.svg.length);
-    $('fSecs').textContent = `${((performance.now() - started) / 1e3).toFixed(1)} s`;
-    refreshActions(); viewChanged();
+    vector.limited = !!colors; vector.opaque = job.opaque && (!colors || colors.every(c => c.a === 255));
+    vector.bitmap = makeBitmap();
+    vector.facts = {fShapes: data.shapes.toLocaleString(), fBytes: bytesText(data.svg.length), fSecs: `${((performance.now() - started) / 1e3).toFixed(1)} s`};
+    if (!colors) job.free = {key, vector};
+    showResult(vector);
   };
-  me.postMessage({module: core, pixels, w: width, h: height, detail: 2 ** (settings.detail / 10), max: QUALITY[settings.qual].pixels}, [pixels.buffer]);
+  me.postMessage({
+    module: core, pixels, w: width, h: height, detail: 2 ** (settings.detail / 10), max: QUALITY[settings.qual].pixels,
+    palette: colors && Uint8Array.from(colors.flatMap(c => [...fromHex(c.hex), c.a])),
+    labels: job.labels?.key === key ? job.labels.data : null,
+  }, [pixels.buffer]);
+}
+let waiting = 0;                           // a change is about to start a conversion
+function convertSoon(ms = 400) { clearTimeout(waiting); waiting = setTimeout(convert, ms); refreshActions(); }
+function showResult(result) {
+  vector = result;
+  for (const id in vector.facts) $(id).textContent = vector.facts[id];
+  refreshActions(); viewChanged();
 }
 
 /* ================================================================ drawing */
@@ -122,8 +147,8 @@ function readSvg(svg) {
   const [, vw, vh] = svg.match(/viewBox="0 0 (\d+) (\d+)"/), line = +svg.match(/stroke-width="([\d.]+)"/)[1];
   const items = [], gradients = {};
   for (const row of svg.split('\n')) {
-    const p = row.match(/^<path (fill|stroke)="([^"]+)" d="([^"]*)"/);
-    if (p) { items.push({fill: p[1] === 'fill', paint: p[2].startsWith('url') ? gradients[p[2].slice(5, -1)] : p[2], path: new Path2D(p[3])}); continue; }
+    const p = row.match(/^<path (fill|stroke)="([^"]+)" d="([^"]*)"(?: fill-opacity="([^"]+)")?/);
+    if (p) { items.push({fill: p[1] === 'fill', paint: p[2].startsWith('url') ? gradients[p[2].slice(5, -1)] : p[2], path: new Path2D(p[3]), alpha: +(p[4] ?? 1)}); continue; }
     const g = row.match(/id="(g\d+)" x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)".*?stop-color="([^"]+)".*?stop-color="([^"]+)"/);
     if (g) { const q = view.createLinearGradient(+g[2], +g[3], +g[4], +g[5]); q.addColorStop(0, g[6]); q.addColorStop(1, g[7]); gradients[g[1]] = q; }
   }
@@ -132,11 +157,12 @@ function readSvg(svg) {
 function paintVector(ctx, w, h, x = 0, y = 0) {
   ctx.setTransform(w / vector.vw, 0, 0, h / vector.vh, x, y);
   ctx.lineWidth = vector.line;
-  for (const {fill, paint, path} of vector.items) {
+  for (const {fill, paint, path, alpha} of vector.items) {
+    ctx.globalAlpha = alpha;
     if (fill) { ctx.fillStyle = paint; ctx.fill(path); } else { ctx.strokeStyle = paint; ctx.stroke(path); }
   }
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (!picture.opaque) return;             // close the faint see-through seams between shapes
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1;
+  if (!vector.opaque) return;             // close the faint see-through seams between shapes
   ctx.globalCompositeOperation = 'destination-over';
   for (let i = 0; i < 3; i++) ctx.drawImage(ctx.canvas, 0, 0);
   ctx.globalCompositeOperation = 'source-over';
@@ -147,6 +173,11 @@ function render(w, h, background) {
   paintVector(ctx, w, h);
   if (background) { ctx.globalCompositeOperation = 'destination-over'; ctx.fillStyle = background; ctx.fillRect(0, 0, w, h); }
   return canvas;
+}
+
+function makeBitmap() {                    // what the viewer shows until you zoom in closer
+  const k = Math.min(2, (touchDevice ? 2048 : 3000) / Math.max(picture.w, picture.h));
+  return render(Math.max(1, Math.round(picture.w * k)), Math.max(1, Math.round(picture.h * k)));
 }
 
 /* ================================================================= viewer */
@@ -198,18 +229,18 @@ function draw() {
   const {width, height} = $('view');
   view.setTransform(1, 0, 0, 1, 0, 0); view.clearRect(0, 0, width, height);
   if (!picture) return;
-  const box = pictureBox(), ready = !!vector?.bitmap;
+  const box = pictureBox(), ready = !!vector?.bitmap && !picking;
   const left = Math.max(0, cam.x), right = Math.min(stageW, cam.x + picture.w * cam.s);
   const top = Math.max(0, cam.y), bottom = Math.min(stageH, cam.y + picture.h * cam.s);
   barAt = ready ? clamp(split * stageW, left, right) : right;
-  const side = (a, b, paint) => {
+  const side = (a, b, opaque, paint) => {
     if (b <= a) return;
     view.save(); view.beginPath(); view.rect(a * dpr, 0, (b - a) * dpr, height); view.clip();
-    if (!picture.opaque) { view.fillStyle = checker ??= makeChecker(); view.fillRect(...box); }
+    if (!opaque) { view.fillStyle = checker ??= makeChecker(); view.fillRect(...box); }
     paint(); view.restore();
   };
-  side(left, barAt, () => { view.imageSmoothingEnabled = cam.s * dpr < 4; view.imageSmoothingQuality = 'high'; view.drawImage(picture.canvas, ...box); });
-  if (ready) side(barAt, right, () => { view.imageSmoothingQuality = 'high'; sharp ? view.drawImage(sharp, 0, 0) : view.drawImage(vector.bitmap, ...box); });
+  side(left, barAt, picture.opaque, () => { view.imageSmoothingEnabled = cam.s * dpr < 4; view.imageSmoothingQuality = 'high'; view.drawImage(picture.canvas, ...box); });
+  if (ready) side(barAt, right, vector.opaque, () => { view.imageSmoothingQuality = 'high'; sharp ? view.drawImage(sharp, 0, 0) : view.drawImage(vector.bitmap, ...box); });
 
   bar.hidden = $('tagA').hidden = $('tagB').hidden = !ready;
   if (!ready) return;
@@ -246,6 +277,10 @@ const place = e => { const r = stage.getBoundingClientRect(); return {x: e.clien
 stage.addEventListener('pointerdown', e => {
   if (!picture || e.button || e.target.closest('button, #busy')) return;
   const p = place(e), onBar = !!e.target.closest('#bar');
+  if (picking) {
+    e.preventDefault(); if (pointers.size) return;
+    pointers.set(e.pointerId, p); stage.setPointerCapture(e.pointerId); mode = 'sample'; aimAt(p, e.pointerType); return;
+  }
   if (e.pointerType === 'mouse' || onBar) e.preventDefault();      // no text or picture selection
   cancelAnimationFrame(glide); getSelection()?.removeAllRanges();
   pointers.set(e.pointerId, p); stage.setPointerCapture(e.pointerId);
@@ -255,6 +290,7 @@ stage.addEventListener('pointerdown', e => {
   else { stage.focus({preventScroll: true, focusVisible: false}); if (!isFit()) stage.classList.add('moving'); }
 });
 stage.addEventListener('pointermove', e => {
+  if (picking) { if (e.pointerType === 'mouse' || pointers.has(e.pointerId)) aimAt(place(e), e.pointerType); return; }
   const was = pointers.get(e.pointerId); if (!was) return;
   const p = place(e); pointers.set(e.pointerId, p); travelled += Math.hypot(p.x - was.x, p.y - was.y);
   if (mode === 'slide') { split = clamp((p.x - grab) / stageW, 0, 1); redraw(); }
@@ -266,6 +302,7 @@ stage.addEventListener('pointermove', e => {
 });
 function release(e) {
   if (!pointers.delete(e.pointerId)) return;
+  if (mode === 'sample') { mode = ''; if (e.type === 'pointerup') takeAim(); else $('loupe').hidden = true; return; }
   if (pointers.size) { mode = 'pan'; return; }
   document.body.classList.remove('sliding'); stage.classList.remove('moving');
   if (e.type === 'pointerup' && mode === 'pan' && travelled < 8) {
@@ -278,6 +315,7 @@ function release(e) {
 }
 stage.addEventListener('pointerup', release);
 stage.addEventListener('pointercancel', release);
+stage.addEventListener('pointerleave', () => { if (!pointers.size) $('loupe').hidden = true; });
 for (const type of ['dragstart', 'selectstart']) stage.addEventListener(type, e => e.preventDefault());
 stage.addEventListener('contextmenu', e => { if (touchDevice) e.preventDefault(); });
 
@@ -313,6 +351,7 @@ stage.addEventListener('keydown', e => {
 });
 const zoomBy = f => picture && glideTo(cam.s * f), zoomFit = () => picture && glideTo(fitScale), zoomFull = () => picture && glideTo(1);
 addEventListener('keydown', e => {
+  if (e.key === 'Escape' && picking) { stopPicking(); $('dropper').focus(); return; }
   if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.('input')) return;
   const act = {'+': () => zoomBy(1.5), '=': () => zoomBy(1.5), '-': () => zoomBy(1 / 1.5), 0: zoomFit, 1: zoomFull}[e.key];
   if (act) { e.preventDefault(); act(); }
@@ -342,7 +381,9 @@ async function openFile(blob, name) {
 function show(next) {
   const px = next.canvas.getContext('2d').getImageData(0, 0, next.canvas.width, next.canvas.height).data;
   next.opaque = true; for (let i = 3; i < px.length; i += 4) if (px[i] < 255) { next.opaque = false; break; }
-  picture = next; vector = null; split = .5; stageW = 0;
+  next.colors = sampleColors({data: px, width: next.canvas.width, height: next.canvas.height}); next.palettes = suggestPalettes(next.colors);
+  const byHand = !!picture?.palettes.length && !picture.palettes.some(p => sameColors(palette, p));
+  stopPicking(); picture = next; vector = null; split = .5; stageW = 0;
   $('name').textContent = $('name').title = next.name; $('dim').textContent = `${next.w.toLocaleString()} × ${next.h.toLocaleString()}`;
   for (const id of ['fShapes', 'fBytes', 'fSecs']) $(id).textContent = '–';
   const t = $('thumb').getContext('2d'), side = Math.min(next.canvas.width, next.canvas.height); t.clearRect(0, 0, 168, 168); t.imageSmoothingQuality = 'high';
@@ -350,6 +391,8 @@ function show(next) {
   $('pick').textContent = next.sample ? 'Choose a picture' : 'Choose another';
   $('pick').classList.toggle('main', next.sample); $('save').classList.toggle('main', !next.sample);
   if (settings.preset === 'own') { settings.preset = '1'; $('preset-1').checked = true; }
+  steps = byHand ? [palette] : [];         // a palette made by hand is one Undo away on the next picture
+  suggestFor(settings.count); showPalette();
   fillSize(); measure(); convert();
 }
 $('file').addEventListener('change', e => { const [f] = e.target.files; if (f) openFile(f, f.name); e.target.value = ''; });
@@ -375,10 +418,10 @@ function fillSize() {
   $('w').value = Math.max(1, Math.round(picture.w * k)); $('h').value = Math.max(1, Math.round(picture.h * k));
 }
 function refreshActions() {
-  const [w, h] = size(), ready = !!vector && !worker, {label, note} = FORMAT[settings.fmt];
+  const [w, h] = size(), ready = !!vector && !worker && !waiting && !mixing, {label, note} = FORMAT[settings.fmt];
   $('save').disabled = !(ready && w > 0 && h > 0); $('save').textContent = `Save ${label}`;
   $('copy').hidden = settings.fmt !== 'svg'; $('copy').disabled = !ready;
-  $('fmtNote').textContent = note; $('qualNote').textContent = QUALITY[settings.qual].note;
+  $('fmtNote').textContent = note; $('qualNote').textContent = QUALITY[settings.qual].note; $('modeNote').textContent = MODE[settings.mode].note;
 }
 for (const [id, other] of [['w', 'h'], ['h', 'w']]) {
   $(id).addEventListener('input', () => {
@@ -428,18 +471,141 @@ $('copy').onclick = async () => {
   catch { say('The browser blocked copying. Save the SVG instead.'); }
 };
 
+/* ================================================================ palette */
+let palette = [];                          // [{hex, a}], a from 0 to 255
+let chosen = -1;                           // the color being edited
+let steps = [], mixing = false;            // undo history; mixing: a drag in a picker is one step
+let picking = false, aimed = null;
+const HISTORY = 50;
+
+const keepStep = () => { steps.push(palette.map(c => ({...c}))); if (steps.length > HISTORY) steps.shift(); };
+const sameColors = (p, q) => p.length === q.length && p.every((c, i) => c.hex === q[i] && c.a === 255);
+function suggestFor(count) {               // the suggestion closest to that many colors
+  const lone = missingColor(picture.colors, ['#ffffff']), pair = [lone, lone === '#ffffff' ? '#000000' : '#ffffff'];   // a one-color picture has none
+  const pick = picture.palettes.reduce((p, q) => Math.abs(q.length - count) < Math.abs(p.length - count) ? q : p, picture.palettes[0] || pair);
+  palette = pick.map(hex => ({hex, a: 255})); chosen = -1;
+}
+function changed() { showPalette(); convertSoon(); }
+
+const ICON_X = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+function showPalette() {
+  const custom = settings.mode === 'custom';
+  $('suggested').hidden = !custom || !picture.palettes.length; $('palette').hidden = !custom; $('undo').hidden = !steps.length;
+  $('rows').innerHTML = picture.palettes.map((p, i) =>
+    `<label><input type="radio" name="rows" value="${i}" aria-label="${p.length} colors"${sameColors(palette, p) ? ' checked' : ''}><span aria-hidden="true">${p.length}</span><span class="strip">${p.map(hex => `<i style="background:${hex}"></i>`).join('')}</span></label>`).join('');
+  $('swatches').innerHTML = palette.map(({hex, a}, i) =>
+    `<li><button class="swatch" type="button" data-i="${i}" aria-pressed="${i === chosen}" aria-label="Color ${i + 1}, ${hex}" title="${hex}" style="--c:${hex};--a:${a / 255}"></button>${
+      i === chosen && palette.length > MIN_COLORS ? `<button class="remove" type="button" aria-label="Remove ${hex}">${ICON_X}</button>` : ''}</li>`).join('')
+    + (palette.length < MAX_COLORS ? '<li><button id="add" type="button" aria-label="Add a color" title="Add a color"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button></li>' : '');
+  $('editor').hidden = chosen < 0; $('swatchNote').hidden = chosen >= 0;
+  if (chosen >= 0) showEditor();
+}
+function showEditor() {                    // cheap enough to follow a drag
+  const {hex, a} = palette[chosen], part = Math.round(a / 2.55), swatch = $('swatches').children[chosen].firstChild;
+  swatch.style.cssText = `--c:${hex};--a:${a / 255}`; swatch.title = hex; swatch.ariaLabel = `Color ${chosen + 1}, ${hex}`;
+  $('well').style.setProperty('--c', hex); $('color').value = hex;
+  if (document.activeElement !== $('hex')) $('hex').value = hex;
+  $('hex').removeAttribute('aria-invalid');
+  $('opacity').value = part; $('opacity').style.setProperty('--p', `${part}%`); $('opacityText').textContent = part ? `${part}%` : '0%, cut out';
+}
+const swatchButton = i => $('swatches').querySelector(`[data-i="${i}"]`);
+function choose(i) { stopPicking(); chosen = i; lastMix = {}; showPalette(); swatchButton(i)?.focus({preventScroll: true}); }
+function removeColor() {
+  if (chosen < 0 || palette.length <= MIN_COLORS) return;
+  keepStep(); palette.splice(chosen, 1); chosen = Math.min(chosen, palette.length - 1); stopPicking(); changed(); swatchButton(chosen)?.focus();
+}
+
+// Recolour what is on screen at once; the engine then re-decides which shapes suit the new color.
+let previewFrame = 0;
+const written = hex => hex[1] === hex[2] && hex[3] === hex[4] && hex[5] === hex[6] ? `#${hex[1]}${hex[3]}${hex[5]}` : hex;   // as the engine shortens it
+function setColor(hex) {
+  const from = palette[chosen].hex; if (hex === from) return;
+  const shared = palette.some((c, i) => i !== chosen && (c.hex === from || c.hex === hex));
+  palette[chosen].hex = hex; showEditor();
+  if (!vector?.limited || shared) return;
+  for (const item of vector.items) if (item.paint === written(from)) item.paint = written(hex);
+  vector.svg = vector.svg.replaceAll(`"${written(from)}"`, `"${written(hex)}"`);
+  previewFrame ||= requestAnimationFrame(() => { previewFrame = 0; if (vector?.limited) { vector.bitmap = makeBitmap(); viewChanged(); } });
+}
+let lastMix = {};                          // quick key presses on one color also count as one step
+function mix(apply) {
+  const now = performance.now(), more = lastMix.i === chosen && now - lastMix.t < 1000; lastMix = {i: chosen, t: now};
+  if (!mixing) { if (!more) keepStep(); mixing = true; $('undo').hidden = false; }
+  clearTimeout(waiting); waiting = 0; if (worker) endWork(); refreshActions(); apply();
+}
+function mixed() { if (mixing) { mixing = false; changed(); } }
+
+$('rows').addEventListener('change', e => {
+  const p = picture.palettes[+e.target.value]; keepStep(); settings.count = p.length; remember();
+  palette = p.map(hex => ({hex, a: 255})); chosen = -1; stopPicking(); changed();
+  $('rows').querySelector(':checked')?.focus({preventScroll: true});
+});
+$('swatches').addEventListener('click', e => {
+  if (e.target.closest('.remove')) { removeColor(); return; }
+  if (e.target.closest('#add')) {
+    keepStep(); palette.push({hex: missingColor(picture.colors, palette.map(c => c.hex)), a: 255}); chosen = palette.length - 1; stopPicking(); changed(); swatchButton(chosen)?.focus({preventScroll: true}); return;
+  }
+  const s = e.target.closest('.swatch'); if (s) choose(+s.dataset.i === chosen ? -1 : +s.dataset.i);
+});
+$('swatches').addEventListener('keydown', e => { if ((e.key === 'Delete' || e.key === 'Backspace') && +e.target.dataset.i === chosen) { e.preventDefault(); removeColor(); } });
+$('undo').onclick = () => { if (!steps.length) return; palette = steps.pop(); chosen = -1; mixing = false; lastMix = {}; stopPicking(); changed(); };
+$('color').addEventListener('input', () => mix(() => setColor($('color').value)));
+for (const type of ['change', 'blur']) { $('color').addEventListener(type, mixed); $('opacity').addEventListener(type, mixed); }
+$('opacity').addEventListener('pointerup', mixed);   // dragged away and back: no change event comes
+$('hex').addEventListener('focus', () => $('hex').select());
+$('hex').addEventListener('input', () => { const hex = readHex($('hex').value); $('hex').toggleAttribute('aria-invalid', false); if (hex && $('hex').value.replace('#', '').length === 6) mix(() => setColor(hex)); });
+$('hex').addEventListener('change', () => {
+  const hex = readHex($('hex').value);
+  if (!hex) { $('hex').setAttribute('aria-invalid', 'true'); return; }
+  if (hex !== palette[chosen].hex) mix(() => setColor(hex)); $('hex').value = hex; mixed();
+});
+$('hex').addEventListener('keydown', e => { if (e.key === 'Enter') $('hex').blur(); });
+$('opacity').addEventListener('input', () => mix(() => { palette[chosen].a = Math.round($('opacity').value * 2.55); showEditor(); }));
+
+/* ------------------------------------------------------------- eyedropper */
+function startPicking() { picking = true; aimed = null; stage.classList.add('picking'); $('aim').hidden = false; $('dropper').setAttribute('aria-pressed', 'true'); redraw(); }
+function stopPicking() {
+  if (!picking) return;
+  picking = false; stage.classList.remove('picking'); $('aim').hidden = $('loupe').hidden = true; $('dropper').setAttribute('aria-pressed', 'false'); redraw();
+}
+const LENS = 11;                           // pixels across the magnifier
+function aimAt(p, pointer) {
+  const {canvas} = picture, x = Math.floor((p.x - cam.x) / cam.s * canvas.width / picture.w), y = Math.floor((p.y - cam.y) / cam.s * canvas.height / picture.h);
+  const inside = x >= 0 && y >= 0 && x < canvas.width && y < canvas.height, px = inside && canvas.getContext('2d').getImageData(x, y, 1, 1).data;
+  aimed = px && px[3] > 127 ? toHex([px[0], px[1], px[2]]) : null;
+  $('loupe').hidden = !aimed; if (!aimed) return;
+  const lens = $('lens').getContext('2d'), size = $('lens').width, cell = size / LENS, half = (LENS - 1) / 2;
+  lens.clearRect(0, 0, size, size); lens.imageSmoothingEnabled = false; lens.drawImage(canvas, x - half, y - half, LENS, LENS, 0, 0, size, size);
+  lens.lineWidth = 6; lens.strokeStyle = '#0008'; lens.strokeRect(half * cell, half * cell, cell, cell); lens.lineWidth = 3; lens.strokeStyle = '#fff'; lens.strokeRect(half * cell, half * cell, cell, cell);
+  const w = 122, h = 154, touch = pointer !== 'mouse';                      // a finger hides what is under it, so sit above
+  let left = touch ? p.x - w / 2 : p.x + 20, top = touch ? p.y - h - 28 : p.y + 20;
+  if (!touch && left + w > stageW - 8) left = p.x - w - 20;
+  if (!touch && top + h > stageH - 8) top = p.y - h - 20;
+  if (touch && top < 8) { top = 8; left = p.x + (p.x > stageW / 2 ? -w - 40 : 40); }
+  $('loupe').style.transform = `translate(${clamp(left, 8, stageW - w - 8)}px,${clamp(top, 8, stageH - h - 8)}px)`;
+  $('lens').style.setProperty('--c', aimed); $('lensHex').textContent = aimed;
+}
+function takeAim() {
+  const hex = aimed; if (!hex) return;
+  stopPicking(); if (hex === palette[chosen].hex) return;
+  keepStep(); setColor(hex); changed();
+}
+$('dropper').onclick = () => { if (picking) stopPicking(); else startPicking(); };
+$('aimOff').onclick = stopPicking;
+
 /* =============================================================== controls */
+segmented('mode', MODE, () => { stopPicking(); showPalette(); convert(); refreshActions(); });
 segmented('qual', QUALITY, () => { refreshActions(); convert(); });
 segmented('fmt', FORMAT, () => { say(); refreshActions(); });
 segmented('preset', PRESET, () => { fillSize(); refreshActions(); if (settings.preset === 'own' && !touchDevice) $('w').focus(); });
-const detail = $('detail'); let detailTimer = 0;
+const detail = $('detail');
 function showDetail() {
   const v = settings.detail, text = v < -5 ? 'Much simpler' : v < 0 ? 'Simpler' : v === 0 ? 'Standard' : v <= 5 ? 'Finer' : 'Finest';
   $('detailText').textContent = text; detail.setAttribute('aria-valuetext', text); detail.style.setProperty('--p', `${(v + 10) * 5}%`);
 }
 detail.value = settings.detail; showDetail();
 detail.addEventListener('input', () => { settings.detail = +detail.value; showDetail(); });
-detail.addEventListener('change', () => { remember(); clearTimeout(detailTimer); detailTimer = setTimeout(convert, 300); });
+detail.addEventListener('change', () => { remember(); convertSoon(300); });
 detail.addEventListener('dblclick', () => { detail.value = settings.detail = 0; showDetail(); detail.dispatchEvent(new Event('change')); });
 $('cancel').onclick = () => { if (worker) pauseWork('Stopped'); else convert(); };
 refreshActions();
